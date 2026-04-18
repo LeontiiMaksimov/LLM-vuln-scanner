@@ -1,0 +1,48 @@
+# ============================================================
+# systemd unit for the vulnerability scanner.
+#
+# This depends on ollama.service being up (installed by Ollama's
+# install script).
+#
+# The actual target codebase is set in config.yaml.
+# For ad-hoc one-off scans, use scripts/run-scan.sh directly.
+# ============================================================
+
+[Unit]
+Description=LLM-powered vulnerability scanner
+Documentation=file://@PROJECT_ROOT@/README.md
+After=ollama.service network.target
+Requires=ollama.service
+
+[Service]
+Type=simple
+User=@SCANNER_USER@
+Group=@SCANNER_USER@
+WorkingDirectory=@PROJECT_ROOT@
+
+Environment="PATH=@PROJECT_ROOT@/venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="PYTHONPATH=@PROJECT_ROOT@"
+
+# Wait up to 5 minutes for Ollama to be ready before starting
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 60); do curl -sf http://127.0.0.1:11434/api/tags >/dev/null && exit 0; sleep 5; done; exit 1'
+
+ExecStart=@PROJECT_ROOT@/venv/bin/python -m scanner.main \
+    --config @PROJECT_ROOT@/config.yaml
+
+# Graceful shutdown - scanner checkpoints frequently so SIGTERM is safe
+KillSignal=SIGTERM
+TimeoutStopSec=120
+
+# Don't auto-restart - if the scan finishes or fails, that's a state
+# that needs human review. Use scripts/run-scan.sh --resume to continue.
+Restart=no
+
+MemoryMax=64G
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vuln-scanner
+
+[Install]
+WantedBy=multi-user.target

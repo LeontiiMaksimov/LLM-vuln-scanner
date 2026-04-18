@@ -1,0 +1,1028 @@
+"""
+llm_client.py - Ollama client using the SYNC chat() API.
+
+The async Ollama client throws silent exceptions. The sync client
+(from ollama import chat) works reliably. We wrap it in
+asyncio.to_thread() so it doesn't block the event loop.
+
+RETRY STRATEGY (adaptive, based on failure mode):
+    - On EMPTY response: reduce num_predict, then trim context, then minimal prompt
+    - On BAD JSON: up to 3 nudge attempts appending the bad response + a "fix it"
+      instruction, then minimal prompt
+    - On EXCEPTION: pause and retry (longer pause for GPU OOM)
+
+    Total attempts capped at 8 (was 5). The extra budget almost all goes to
+    JSON nudging, which empirically is the most common recoverable failure.
+
+ADAPTIVE num_ctx:
+    Ollama allocates KV cache sized to num_ctx per parallel slot. With
+    OLLAMA_NUM_PARALLEL=3 and num_ctx=32768, that's 3x 32K worth of KV
+    cache permanently resident in VRAM even when prompts are 2K. Instead,
+    we round num_ctx up to the next power of two above (input + num_predict
+    + margin). For typical ~2K prompts + 4K output, this gives num_ctx=8192
+    and frees several GB of VRAM - often the difference between fitting
+    on one GPU and spilling layers into system RAM.
+
+DEBUG DUMPS:
+    When config.debug.dump_llm_responses is true, every LLM exchange is
+    written to {debug_dir}/<tag>.txt. The tag is supplied by the caller
+    (analyzer/verifier) and encodes pass, lens, and function id. Much
+    easier to skim than the DB during debugging. Failures are always
+    dumped (under a failures/ subdir) regardless of that flag, so you
+    can always see why a call gave up.
+"""
+
+from __future__ import annotations
+import asyncio
+import inspect
+import json
+import re
+import subprocess
+import time
+import logging
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+# Use the SYNC API - confirmed working
+from ollama import chat as ollama_chat
+from ollama import list as ollama_list
+
+from scanner.config import LLMConfig, SamplingConfig, DebugConfig
+
+
+logger = logging.getLogger(__name__)
+
+
+# Probe whether the installed ollama Python client supports `think`.
+# This parameter disables reasoning mode on thinking models (gemma4,
+# deepseek-r1, qwen-qwq, etc). Without it, these models burn their entire
+# num_predict budget on internal reasoning and return content="".
+try:
+    _CHAT_SUPPORTS_THINK = 'think' in inspect.signature(ollama_chat).parameters
+except (ValueError, TypeError):
+    _CHAT_SUPPORTS_THINK = False
+
+if not _CHAT_SUPPORTS_THINK:
+    logger.warning(
+        "Installed ollama Python client does not support the 'think' "
+        "parameter. Reasoning-mode models (gemma4, deepseek-r1, qwen-qwq, "
+        "etc.) may return empty content because reasoning consumes the "
+        "token budget. Upgrade with: pip install -U ollama"
+    )
+
+
+# ─── Stats ───────────────────────────────────────────────────
+
+@dataclass
+class LLMStats:
+    total_requests: int = 0
+    successful_requests: int = 0
+    failed_requests: int = 0
+    empty_responses: int = 0
+    json_parse_failures: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    total_duration_seconds: float = 0.0
+    start_time: float = 0.0
+
+    def __post_init__(self):
+        self.start_time = time.time()
+
+    @property
+    def wall_clock_hours(self) -> float:
+        return (time.time() - self.start_time) / 3600
+
+    @property
+    def requests_per_hour(self) -> float:
+        if self.wall_clock_hours == 0:
+            return 0
+        return self.total_requests / self.wall_clock_hours
+
+    def summary(self) -> str:
+        return (
+            f"req={self.total_requests} "
+            f"ok={self.successful_requests} "
+            f"fail={self.failed_requests} "
+            f"empty={self.empty_responses} "
+            f"jsonerr={self.json_parse_failures} "
+            f"in_tok={self.total_input_tokens:,} "
+            f"out_tok={self.total_output_tokens:,} "
+            f"rate={self.requests_per_hour:.0f}/h "
+            f"elapsed={self.wall_clock_hours:.1f}h"
+        )
+
+
+# ─── Attempt record (for consolidated error logging) ─────────
+
+@dataclass
+class AttemptRecord:
+    """One attempt's outcome. Collected for the summary error log."""
+    num: int
+    strategy: str
+    temperature: float
+    num_ctx: int
+    num_predict: int
+    duration_s: float
+    outcome: str            # "ok" | "empty" | "bad_json" | "exception"
+    in_tokens: int = 0
+    out_tokens: int = 0
+    content_preview: str = ""
+    exception: str = ""
+
+
+# ─── Low-level sync call ─────────────────────────────────────
+
+def _sync_chat(
+    model: str,
+    messages: list[dict],
+    options: dict,
+    keep_alive: str,
+    think: bool = False,
+) -> dict:
+    """
+    The actual Ollama call using the sync API. This runs in a thread.
+
+    Returns a dict with 'content', 'thinking', 'prompt_eval_count', 'eval_count'.
+
+    `think` controls reasoning mode. Defaults to False because reasoning
+    models otherwise spend their entire num_predict budget thinking and
+    never emit the structured JSON we actually want. Ignored silently if
+    the installed ollama client doesn't support the parameter.
+    """
+    kwargs = {
+        "model": model,
+        "messages": messages,
+        "options": options,
+        "keep_alive": keep_alive,
+    }
+    if _CHAT_SUPPORTS_THINK:
+        kwargs["think"] = think
+
+    response = ollama_chat(**kwargs)
+
+    # Capture the thinking content separately so we can log it when the
+    # user-visible content came back empty (helps diagnose whether the
+    # model ignored think=False or hit num_predict mid-thought).
+    thinking = getattr(response.message, 'thinking', None) or ""
+
+    return {
+        'content': response.message.content or "",
+        'thinking': thinking,
+        'prompt_eval_count': getattr(response, 'prompt_eval_count', 0) or 0,
+        'eval_count': getattr(response, 'eval_count', 0) or 0,
+    }
+
+
+# ─── num_ctx sizing ──────────────────────────────────────────
+
+# The ladder has two zones:
+#   - VRAM-safe zone: [4096, 8192, 16384, 32768]. These all fit on a 32GB
+#     card with Q6 + 2 parallel slots (KV = 3.5 GB max).
+#   - Overflow zone: [65536]. Only reached when input + num_predict forces
+#     it. Uses ~7 GB KV cache → spills 3-5 GB to system RAM. Meant for
+#     occasional deep-reasoning calls, not the baseline.
+#
+# Critical: _CTX_LADDER[-1] (the warmup ceiling) is what determines how
+# Ollama allocates KV cache at model load time. That stays small so the
+# model fits entirely in VRAM from the start. Ollama expands KV cache
+# per-request when bigger num_ctx is requested, but doesn't shrink.
+# So if you DON'T ever make a 65K call, you stay at VRAM-fit forever.
+_CTX_LADDER = [4096, 8192, 16384, 32768, 65536]
+
+# Warmup loads with this, not _CTX_LADDER[-1]. Keeps initial allocation
+# in VRAM. Raised per-request by _compute_num_ctx when actually needed.
+_WARMUP_NUM_CTX = 16384
+
+
+def _compute_num_ctx(input_tokens: int, num_predict: int, margin: int = 512) -> int:
+    """
+    Round up to the next ladder step above (input + output + margin).
+
+    Capped at 16384 regardless of prompt size - see note above. The
+    scanner's retry ladder will trim oversized prompts rather than
+    raising this ceiling.
+    """
+    needed = input_tokens + num_predict + margin
+    for step in _CTX_LADDER:
+        if needed <= step:
+            return step
+    return _CTX_LADDER[-1]
+
+
+# ─── Debug dump ──────────────────────────────────────────────
+
+def _write_debug_dump(
+    debug_dir: str,
+    tag: str,
+    system_prompt: str,
+    user_prompt: str,
+    attempts: list[AttemptRecord],
+    final_outcome: str,
+    parsed: Optional[dict],
+) -> None:
+    """Write a human-readable transcript of one analyze() call to disk."""
+    try:
+        # Sanitize tag into a safe filename (but allow / for subdirs)
+        safe_tag = re.sub(r'[^A-Za-z0-9_\-./]', '_', tag)
+        out_path = Path(debug_dir) / f"{safe_tag}.txt"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        lines: list[str] = []
+        lines.append(f"=== LLM exchange: {tag} ===")
+        lines.append(f"Timestamp:     {time.strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(f"Final outcome: {final_outcome}")
+        lines.append(f"Total attempts: {len(attempts)}")
+        lines.append("")
+        lines.append("--- SYSTEM PROMPT ---")
+        lines.append(system_prompt)
+        lines.append("")
+        lines.append("--- USER PROMPT ---")
+        lines.append(user_prompt)
+        lines.append("")
+        lines.append("--- ATTEMPTS ---")
+        for a in attempts:
+            lines.append(
+                f"\n[attempt {a.num}] strategy={a.strategy} "
+                f"temp={a.temperature} num_ctx={a.num_ctx} "
+                f"num_predict={a.num_predict} "
+                f"took={a.duration_s:.1f}s -> {a.outcome}"
+            )
+            if a.in_tokens or a.out_tokens:
+                lines.append(f"  tokens: in={a.in_tokens} out={a.out_tokens}")
+            if a.content_preview:
+                preview = a.content_preview
+                if len(preview) > 2000:
+                    preview = preview[:2000] + " ... [truncated]"
+                lines.append(f"  content: {preview}")
+            if a.exception:
+                lines.append(f"  exception: {a.exception}")
+        lines.append("")
+        lines.append("--- PARSED FINDINGS ---")
+        if parsed is None:
+            lines.append("(none - all attempts failed)")
+        else:
+            lines.append(json.dumps(parsed, indent=2, default=str))
+
+        out_path.write_text("\n".join(lines), encoding="utf-8")
+    except Exception as e:
+        # Debug dumps must NEVER crash the scanner
+        logger.debug(f"Debug dump failed for {tag}: {e}")
+
+
+# ─── The client ──────────────────────────────────────────────
+
+class OllamaClient:
+
+    def __init__(
+        self,
+        config: LLMConfig,
+        debug: Optional[DebugConfig] = None,
+    ):
+        self.config = config
+        self.debug = debug or DebugConfig()
+        self.semaphore = asyncio.Semaphore(config.max_concurrent_requests)
+        self.stats = LLMStats()
+
+    # ── Public API ───────────────────────────────────────────
+
+    async def analyze(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        sampling: Optional[SamplingConfig] = None,
+        force_json: bool = True,
+        debug_tag: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        Run analysis. Returns the parsed JSON (dict with "findings") or,
+        after all retries fail, a dict with an empty findings list.
+
+        debug_tag: if set and debug.dump_llm_responses is enabled, the
+            full exchange is dumped to {debug_dir}/{debug_tag}.txt.
+            Use slash-separated segments to organize files into subfolders
+            (e.g. "pass4/memory_safety/func_123").
+        """
+        sampling = sampling or SamplingConfig()
+
+        sys_tokens = len(system_prompt) // 4
+        usr_tokens = len(user_prompt) // 4
+        total_tokens = sys_tokens + usr_tokens
+        num_ctx = _compute_num_ctx(total_tokens, sampling.num_predict)
+
+        logger.info(
+            f"LLM call: system={sys_tokens}tok user={usr_tokens}tok "
+            f"total={total_tokens}tok temp={sampling.temperature} "
+            f"max_out={sampling.num_predict} num_ctx={num_ctx}"
+        )
+
+        if total_tokens > num_ctx - sampling.num_predict - 256:
+            logger.warning(
+                f"LARGE PROMPT: {total_tokens} tokens with num_ctx={num_ctx}. "
+                f"Response may be truncated."
+            )
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        base_options = {
+            "temperature": sampling.temperature,
+            "num_predict": sampling.num_predict,
+            "top_p": sampling.top_p,
+            "num_ctx": num_ctx,
+        }
+
+        async with self.semaphore:
+            return await self._call_with_recovery(
+                messages=messages,
+                base_options=base_options,
+                force_json=force_json,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                debug_tag=debug_tag,
+            )
+
+    # ── Retry engine ─────────────────────────────────────────
+
+    async def _call_with_recovery(
+        self,
+        messages: list[dict],
+        base_options: dict,
+        force_json: bool,
+        system_prompt: str,
+        user_prompt: str,
+        debug_tag: Optional[str],
+    ) -> Optional[dict]:
+        """
+        Adaptive retry. The next strategy is chosen based on HOW the
+        previous attempt failed, not just the attempt number.
+        """
+        MAX_ATTEMPTS = 8
+
+        empty_streak = 0       # consecutive empty responses so far
+        json_nudge_count = 0   # nudge attempts made for bad JSON
+        current_messages = list(messages)
+
+        attempts: list[AttemptRecord] = []
+        final_outcome = "exhausted"
+        final_parsed: Optional[dict] = None
+
+        # Attempt 1 is always "original". Each iteration runs one attempt
+        # and decides the NEXT strategy based on this attempt's outcome.
+        next_strategy = "original"
+
+        for attempt_num in range(1, MAX_ATTEMPTS + 1):
+            strategy = next_strategy
+
+            # Build per-attempt options and messages
+            options, attempt_messages = self._build_attempt(
+                strategy=strategy,
+                base_options=base_options,
+                base_messages=messages,
+                current_messages=current_messages,
+                user_prompt=user_prompt,
+                json_nudge_count=json_nudge_count,
+            )
+
+            logger.debug(
+                f"  attempt {attempt_num}/{MAX_ATTEMPTS} "
+                f"strategy={strategy} "
+                f"temp={options['temperature']} "
+                f"num_ctx={options['num_ctx']} "
+                f"num_predict={options['num_predict']}"
+            )
+
+            # Execute
+            self.stats.total_requests += 1
+            start = time.time()
+            record = AttemptRecord(
+                num=attempt_num,
+                strategy=strategy,
+                temperature=options['temperature'],
+                num_ctx=options['num_ctx'],
+                num_predict=options['num_predict'],
+                duration_s=0.0,
+                outcome="pending",
+            )
+
+            try:
+                result = await asyncio.to_thread(
+                    _sync_chat,
+                    self.config.model,
+                    attempt_messages,
+                    options,
+                    self.config.keep_alive,
+                    self.config.think,
+                )
+                record.duration_s = time.time() - start
+                record.in_tokens = result['prompt_eval_count']
+                record.out_tokens = result['eval_count']
+
+                self.stats.total_duration_seconds += record.duration_s
+                self.stats.total_input_tokens += record.in_tokens
+                self.stats.total_output_tokens += record.out_tokens
+
+                content = result['content'].strip()
+                thinking = result.get('thinking', '').strip()
+                record.content_preview = content[:500]
+
+                # EMPTY
+                if not content:
+                    empty_streak += 1
+                    self.stats.empty_responses += 1
+                    record.outcome = "empty"
+                    # If the model produced thinking tokens but no visible
+                    # content, our think=False setting was ignored or the
+                    # thinking exhausted num_predict. Record this so the
+                    # debug dump shows the actual output.
+                    if thinking:
+                        preview = thinking[:500]
+                        record.content_preview = (
+                            f"[thinking-only output, {len(thinking)} chars]: "
+                            f"{preview}"
+                        )
+                    attempts.append(record)
+                    next_strategy = self._next_on_empty(empty_streak)
+                    await asyncio.sleep(1)
+                    continue
+
+                # We got content - break the empty streak
+                empty_streak = 0
+
+                # RAW MODE - no JSON parse needed
+                if not force_json:
+                    record.outcome = "ok"
+                    attempts.append(record)
+                    self.stats.successful_requests += 1
+                    final_parsed = {"raw": content}
+                    final_outcome = "ok"
+                    break
+
+                # PARSE JSON
+                parsed = self._extract_json(content)
+                if parsed is not None:
+                    record.outcome = "ok"
+                    attempts.append(record)
+                    self.stats.successful_requests += 1
+                    final_parsed = parsed
+                    final_outcome = "ok"
+                    break
+
+                # BAD JSON
+                self.stats.json_parse_failures += 1
+                record.outcome = "bad_json"
+                attempts.append(record)
+
+                # Append bad response + nudge instruction for the next attempt
+                current_messages = list(messages) + [
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": self._json_nudge_text(
+                        json_nudge_count
+                    )},
+                ]
+                json_nudge_count += 1
+                next_strategy = self._next_on_bad_json(json_nudge_count)
+                await asyncio.sleep(1)
+                continue
+
+            except Exception as e:
+                record.duration_s = time.time() - start
+                record.outcome = "exception"
+                record.exception = f"{type(e).__name__}: {e!r}"
+                attempts.append(record)
+
+                err_str = str(e).lower()
+                is_oom = "out of memory" in err_str or "cuda" in err_str
+                if is_oom:
+                    logger.error(
+                        f"  GPU OOM on attempt {attempt_num}, pausing 30s..."
+                    )
+                    await asyncio.sleep(30)
+                else:
+                    # Normal backoff
+                    idx = min(
+                        attempt_num - 1,
+                        len(self.config.retry_backoff_seconds) - 1,
+                    )
+                    await asyncio.sleep(
+                        self.config.retry_backoff_seconds[idx]
+                    )
+
+                # Treat exceptions like empties for strategy selection
+                next_strategy = self._next_on_empty(empty_streak + 1)
+                continue
+
+        # Loop exited. Either we broke (success) or ran out of attempts.
+        if final_parsed is None:
+            self.stats.failed_requests += 1
+            final_outcome = self._classify_final(attempts)
+            self._log_final_failure(debug_tag, attempts, final_outcome)
+            final_parsed = {"findings": []}
+
+        # Debug dump (regardless of success/fail, if enabled)
+        if self.debug.dump_llm_responses and debug_tag:
+            _write_debug_dump(
+                debug_dir=self.debug.debug_dir,
+                tag=debug_tag,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                attempts=attempts,
+                final_outcome=final_outcome,
+                parsed=final_parsed if final_outcome == "ok" else None,
+            )
+        elif self.debug.dump_failures_only and debug_tag \
+                and final_outcome != "ok":
+            # Always dump failures even if full dumping is off
+            _write_debug_dump(
+                debug_dir=self.debug.debug_dir,
+                tag=f"failures/{debug_tag}",
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                attempts=attempts,
+                final_outcome=final_outcome,
+                parsed=None,
+            )
+
+        return final_parsed
+
+    # ── Strategy picking ─────────────────────────────────────
+
+    @staticmethod
+    def _next_on_empty(empty_streak: int) -> str:
+        """
+        Choose the next strategy after an empty response.
+
+        For reasoning models (think=True), empty responses usually mean
+        the model exhausted num_predict on its thinking chain before
+        emitting the JSON. The fix is MORE tokens, not fewer.
+        So the ladder progression is:
+          1. grow_output  - 2x num_predict (may push num_ctx up a step)
+          2. grow_output_2 - 4x num_predict (last VRAM-safe step)
+          3. minimal      - drop reasoning, short prompt, fits anywhere
+        """
+        if empty_streak == 1:
+            return "grow_output"      # 2x num_predict
+        if empty_streak == 2:
+            return "grow_output_2"    # 4x num_predict
+        return "minimal"              # give up on reasoning, small prompt
+
+    @staticmethod
+    def _next_on_bad_json(nudges_done: int) -> str:
+        """
+        Choose the next strategy after a bad-JSON response.
+
+        Three nudge attempts at increasing firmness, then minimal prompt.
+        """
+        if nudges_done <= 3:
+            return f"json_nudge_{nudges_done}"
+        return "minimal"
+
+    def _build_attempt(
+        self,
+        strategy: str,
+        base_options: dict,
+        base_messages: list[dict],
+        current_messages: list[dict],
+        user_prompt: str,
+        json_nudge_count: int,
+    ) -> tuple[dict, list[dict]]:
+        """Return (options, messages) for the given strategy."""
+        options = dict(base_options)
+
+        if strategy == "original":
+            return options, list(base_messages)
+
+        if strategy == "grow_output":
+            # Give the model more room for thinking + answer. Recompute
+            # num_ctx based on the new num_predict; may cross a ladder step.
+            options["num_predict"] = options["num_predict"] * 2
+            input_tokens = sum(len(m["content"]) // 4 for m in base_messages)
+            options["num_ctx"] = _compute_num_ctx(
+                input_tokens, options["num_predict"]
+            )
+            return options, list(base_messages)
+
+        if strategy == "grow_output_2":
+            # Final reasoning-room attempt before falling back to minimal.
+            # 4x the original num_predict lands us in the 65K overflow zone
+            # for typical prompts - intentional, as a last resort before
+            # abandoning the reasoning chain entirely.
+            options["num_predict"] = options["num_predict"] * 4
+            input_tokens = sum(len(m["content"]) // 4 for m in base_messages)
+            options["num_ctx"] = _compute_num_ctx(
+                input_tokens, options["num_predict"]
+            )
+            return options, list(base_messages)
+
+        if strategy == "reduce_output":
+            # Legacy name retained for backwards compatibility with older
+            # failure paths. Rarely hit now.
+            options["num_predict"] = max(1024, options["num_predict"] // 2)
+            return options, list(base_messages)
+
+        if strategy == "reduce_ctx":
+            # Halve num_ctx (min 4096) and trim the prompt body
+            new_ctx = max(4096, options["num_ctx"] // 2)
+            options["num_ctx"] = new_ctx
+            options["num_predict"] = min(options["num_predict"], 2048)
+            options["temperature"] = 0.3
+
+            trimmed_user = self._trim_user_prompt(user_prompt, max_chars=8000)
+            trimmed_messages = [
+                base_messages[0],  # keep system prompt
+                {"role": "user", "content": trimmed_user},
+            ]
+            return options, trimmed_messages
+
+        if strategy.startswith("json_nudge_"):
+            # current_messages already has the bad response + nudge appended
+            options["temperature"] = min(
+                0.5, 0.2 + 0.1 * (json_nudge_count - 1)
+            )
+            return options, list(current_messages)
+
+        if strategy == "minimal":
+            short_system = (
+                "You are a security auditor. Analyze code for "
+                "vulnerabilities. Respond ONLY with JSON: "
+                '{"findings": []} if none, or '
+                '{"findings": [{"cwe_id":"CWE-XXX","severity":"HIGH",'
+                '"description":"...","exploit_scenario":"...",'
+                '"affected_lines":"1:5","confidence":0.8,'
+                '"suggested_fix":"..."}]} if found.'
+            )
+            trimmed_user = self._trim_user_prompt(user_prompt, max_chars=6000)
+            options["temperature"] = 0.3
+            options["num_ctx"] = max(4096, min(options["num_ctx"], 8192))
+            options["num_predict"] = min(options["num_predict"], 2048)
+            return options, [
+                {"role": "system", "content": short_system},
+                {"role": "user", "content": trimmed_user},
+            ]
+
+        # Unknown strategy - fall through to original
+        return options, list(base_messages)
+
+    @staticmethod
+    def _trim_user_prompt(user_prompt: str, max_chars: int) -> str:
+        """
+        Trim a user prompt to fit. Prefer keeping the function body.
+        The build_individual_prompt helper inserts "## Function Body"
+        as a section header; if we find it, keep from there forward.
+        """
+        if len(user_prompt) <= max_chars:
+            return user_prompt
+
+        body_start = user_prompt.find("## Function Body")
+        if body_start != -1 and len(user_prompt) - body_start <= max_chars:
+            return user_prompt[body_start:]
+
+        # Otherwise, take the first chunk and mark as truncated
+        return user_prompt[:max_chars] + "\n[... truncated for retry ...]"
+
+    @staticmethod
+    def _json_nudge_text(nudge_index: int) -> str:
+        """Escalating firmness for successive JSON nudges."""
+        if nudge_index == 0:
+            return (
+                "That response was not valid JSON. Respond ONLY with a JSON "
+                'object. Start with { and end with }. No markdown fences, '
+                "no prose, no explanation."
+            )
+        if nudge_index == 1:
+            return (
+                "Still not valid JSON. You MUST respond with only a JSON "
+                'object of the form {"findings": [...]}. No other text. '
+                "If you found no vulnerabilities, the correct response is "
+                'exactly: {"findings": []}'
+            )
+        return (
+            "Your previous responses have not been parseable JSON. "
+            "Ignore everything else and reply with ONLY this literal text "
+            'if there are no findings: {"findings": []}  '
+            "Otherwise reply with one JSON object containing a findings "
+            "array. Do not wrap it in code fences. Do not explain."
+        )
+
+    # ── Final-failure reporting ──────────────────────────────
+
+    @staticmethod
+    def _classify_final(attempts: list[AttemptRecord]) -> str:
+        """Summarize why we ended up giving up."""
+        outcomes = [a.outcome for a in attempts]
+        if not outcomes:
+            return "no_attempts"
+        if all(o == "empty" for o in outcomes):
+            return "all_empty"
+        if all(o == "exception" for o in outcomes):
+            return "all_exceptions"
+        if outcomes.count("bad_json") >= 3:
+            return "json_unparseable"
+        return "mixed_failures"
+
+    def _log_final_failure(
+        self,
+        debug_tag: Optional[str],
+        attempts: list[AttemptRecord],
+        final_outcome: str,
+    ) -> None:
+        """
+        ONE consolidated error line per failed analyze() call. The per-attempt
+        log lines were DEBUG (not ERROR), and the full transcript is in the
+        .txt dump under failures/.
+        """
+        empties = sum(1 for a in attempts if a.outcome == "empty")
+        bad_json = sum(1 for a in attempts if a.outcome == "bad_json")
+        excs = sum(1 for a in attempts if a.outcome == "exception")
+
+        tag_part = f" [{debug_tag}]" if debug_tag else ""
+
+        # Show the last non-empty content we saw, if any
+        last_content = ""
+        for a in reversed(attempts):
+            if a.content_preview:
+                last_content = a.content_preview[:120]
+                break
+
+        if last_content:
+            logger.error(
+                f"LLM gave up after {len(attempts)} attempts{tag_part}: "
+                f"reason={final_outcome} "
+                f"(empty={empties} bad_json={bad_json} exc={excs}). "
+                f"Last content: {last_content!r}"
+            )
+        else:
+            logger.error(
+                f"LLM gave up after {len(attempts)} attempts{tag_part}: "
+                f"reason={final_outcome} "
+                f"(empty={empties} bad_json={bad_json} exc={excs}). "
+                f"No content received in any attempt - likely CPU offload "
+                f"or OOM. Check `nvidia-smi` and `ollama ps`."
+            )
+
+        if self.debug.debug_dir and debug_tag and \
+                (self.debug.dump_llm_responses or self.debug.dump_failures_only):
+            logger.error(
+                f"  -> debug dump: "
+                f"{Path(self.debug.debug_dir) / 'failures' / debug_tag}.txt"
+            )
+
+    # ── JSON extraction ──────────────────────────────────────
+
+    @staticmethod
+    def _extract_json(text: str) -> Optional[dict]:
+        if not text:
+            return None
+
+        text = text.strip()
+
+        # Direct parse
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+
+        # Strip code fences
+        if text.startswith("```"):
+            lines = text.split("\n")
+            if lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            stripped = "\n".join(lines).strip()
+            try:
+                return json.loads(stripped)
+            except json.JSONDecodeError:
+                pass
+
+        # Find outermost braces
+        first = text.find("{")
+        last = text.rfind("}")
+        if first != -1 and last > first:
+            try:
+                return json.loads(text[first:last + 1])
+            except json.JSONDecodeError:
+                pass
+
+        # Regex for findings block
+        match = re.search(
+            r'\{\s*"findings"\s*:\s*\[.*?\]\s*\}',
+            text,
+            re.DOTALL,
+        )
+        if match:
+            try:
+                return json.loads(match.group())
+            except json.JSONDecodeError:
+                pass
+
+        return None
+
+    # ── Health / warmup / GPU placement ──────────────────────
+
+    async def warmup(self) -> bool:
+        """
+        Warm up the model. CRITICAL: we must pass num_ctx here, otherwise
+        Ollama loads the model with the model's default context length
+        (131072 for Gemma, up to 1M for some others). That pre-allocates
+        KV cache for 128K+ tokens across OLLAMA_NUM_PARALLEL slots, which
+        easily exceeds any single-GPU VRAM and forces CPU offload for the
+        remainder of the process lifetime. Per-request num_ctx overrides
+        this, but it doesn't shrink the already-allocated KV cache.
+        """
+        logger.info(f"Warming up model {self.config.model}...")
+        try:
+            result = await asyncio.to_thread(
+                _sync_chat,
+                self.config.model,
+                [{"role": "user",
+                  "content": 'Say the word "ready" and nothing else.'}],
+                {
+                    "temperature": 0.3,
+                    "num_predict": 20,
+                    # Load with the VRAM-safe warmup size (16384), NOT
+                    # the ladder max. Ollama allocates KV cache sized to
+                    # whatever num_ctx it sees at load time, and that
+                    # determines initial GPU/CPU placement. We want the
+                    # model to land fully on GPU on startup; oversized
+                    # calls can still request a bigger num_ctx later and
+                    # Ollama will grow the allocation as needed.
+                    "num_ctx": _WARMUP_NUM_CTX,
+                },
+                self.config.keep_alive,
+                self.config.think,
+            )
+            content = result['content'].strip()
+            logger.info(
+                f"Model loaded. Response: {content[:80]!r} "
+                f"(loaded at num_ctx={_WARMUP_NUM_CTX})"
+            )
+            return True
+        except Exception as e:
+            logger.error(
+                f"Model warmup failed: {type(e).__name__}: {repr(e)}\n"
+                f"{traceback.format_exc()}"
+            )
+            return False
+
+    async def health_check(self) -> bool:
+        try:
+            models = ollama_list()
+            available = [m.model for m in models.models]
+            if self.config.model not in available:
+                logger.error(
+                    f"Model {self.config.model} not found. "
+                    f"Available: {available}. "
+                    f"Pull it with: ollama pull {self.config.model}"
+                )
+                return False
+            return True
+        except Exception as e:
+            logger.error(
+                f"Ollama health check failed: {type(e).__name__}: {repr(e)}"
+            )
+            return False
+
+    async def check_gpu_placement(self) -> None:
+        """
+        Parse `ollama ps` to detect CPU offload. Logs a prominent ERROR
+        if the model isn't 100% on GPU. This is the diagnostic you want
+        after any model or quantization change.
+        """
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                ["ollama", "ps"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except FileNotFoundError:
+            logger.warning(
+                "`ollama` CLI not in PATH, can't verify GPU placement."
+            )
+            return
+        except subprocess.TimeoutExpired:
+            logger.warning("`ollama ps` timed out after 10s.")
+            return
+        except Exception as e:
+            logger.warning(
+                f"Could not run `ollama ps`: {type(e).__name__}: {e}"
+            )
+            return
+
+        if result.returncode != 0:
+            logger.warning(
+                f"`ollama ps` exited {result.returncode}: "
+                f"{result.stderr.strip()[:200]}"
+            )
+            return
+
+        # Parse: header row then one row per loaded model
+        lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+        model_line = next(
+            (ln for ln in lines[1:] if self.config.model in ln),
+            None,
+        )
+
+        if not model_line:
+            logger.warning(
+                f"Model {self.config.model!r} not listed in `ollama ps`. "
+                f"It may have unloaded between warmup and this check, "
+                f"or the model name may not match exactly."
+            )
+            return
+
+        # Ollama prints 'PROCESSOR' like '100% GPU' or '50%/50% CPU/GPU'
+        # or '100% CPU'
+        if "100% GPU" in model_line and "CPU" not in model_line:
+            logger.info(f"GPU placement OK (100% GPU): {model_line.strip()}")
+            return
+
+        if "CPU" in model_line and "GPU" in model_line:
+            bar = "=" * 72
+            logger.error(bar)
+            logger.error(
+                "  MODEL IS SPLIT BETWEEN CPU AND GPU - THIS IS WHY IT'S SLOW"
+            )
+            logger.error(f"  ollama ps: {model_line.strip()}")
+            logger.error(
+                "  Each layer on CPU is roughly 50-100x slower than a GPU "
+                "layer. Long prompts will frequently time out empty."
+            )
+            logger.error("  FIXES (in order of impact):")
+            logger.error(
+                "    1. Use a smaller quant: `ollama pull gemma4:31b` "
+                "(Q4_K_M ~18GB) vs Q6 (~26GB)"
+            )
+            logger.error(
+                "    2. Reduce OLLAMA_NUM_PARALLEL in "
+                "/etc/systemd/system/ollama.service.d/override.conf "
+                "(each slot duplicates KV cache)"
+            )
+            logger.error(
+                "    3. We now adapt num_ctx per-request; very long prompts "
+                "still reserve more, so consider tightening max_group_tokens"
+            )
+            logger.error(bar)
+            return
+
+        if "100% CPU" in model_line or (
+            "CPU" in model_line and "GPU" not in model_line
+        ):
+            bar = "=" * 72
+            logger.error(bar)
+            logger.error(
+                "  MODEL IS RUNNING ENTIRELY ON CPU."
+            )
+            logger.error(f"  ollama ps: {model_line.strip()}")
+            logger.error("")
+            logger.error(
+                "  This means OLLAMA ISN'T USING THE GPU AT ALL, which is"
+            )
+            logger.error(
+                "  different from a partial CPU/GPU split. Common causes:"
+            )
+            logger.error("")
+            logger.error(
+                "  1. OLLAMA VERSION too old for your GPU architecture."
+            )
+            logger.error(
+                "     RTX 50-series (Blackwell) needs Ollama >= 0.5.7."
+            )
+            logger.error("     Upgrade:  curl -fsSL https://ollama.com/install.sh | sh")
+            logger.error("               sudo systemctl restart ollama")
+            logger.error("")
+            logger.error(
+                "  2. OLLAMA CAN'T FIND CUDA LIBRARIES. Check startup logs:"
+            )
+            logger.error(
+                "     sudo journalctl -u ollama -b | grep -iE 'gpu|cuda|library'"
+            )
+            logger.error(
+                "     Look for 'no compatible GPUs', 'CUDA ... init failure',"
+            )
+            logger.error(
+                "     or 'could not load libcudart'."
+            )
+            logger.error("")
+            logger.error(
+                "  3. DRIVER/RUNTIME MISMATCH. Verify `nvidia-smi` works and"
+            )
+            logger.error(
+                "     Ollama's service user can access the GPU:"
+            )
+            logger.error(
+                "     sudo -u $(systemctl show -p User ollama --value) nvidia-smi"
+            )
+            logger.error(bar)
+            return
+
+        # Unknown format - log it so we can debug later
+        logger.warning(
+            f"Could not parse PROCESSOR column from `ollama ps`: "
+            f"{model_line.strip()}"
+        )

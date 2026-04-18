@@ -1,0 +1,223 @@
+# Example configuration for the vulnerability scanner.
+# Copy this to config.yaml and customize for your environment.
+
+# ─── Target codebase ──────────────────────────────────────────
+target:
+  repo_root: /home/user/code/openbsd-src
+  project_name: "OpenBSD"
+  project_type: openbsd_kernel
+  languages:
+    - c
+    - cpp
+
+# ─── Database ─────────────────────────────────────────────────
+database:
+  path: /dev/shm/vuln_scanner.db
+  snapshot_interval_seconds: 300
+  snapshot_dir: /mnt/nvme/scanner/snapshots
+
+# ─── LLM (Ollama) ─────────────────────────────────────────────
+llm:
+  # Ollama host (default port is 11434)
+  host: "http://127.0.0.1:11434"
+
+  # Model name as registered with Ollama. Pull it first.
+  #
+  # VRAM budget on a 32GB card (assumes Ollama is configured with
+  # OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0, which the
+  # setup script enables):
+  #
+  #   Q6  model (batiai/gemma4-31b:q6)      ~26 GB   <- default, tight fit
+  #     + KV cache (q8_0, 3x 16K adaptive)   ~3 GB
+  #     + CUDA runtime + activations         ~2 GB
+  #     = ~31 GB total on a 32 GB card
+  #
+  #   Q4  model (gemma4:31b, Q4_K_M)        ~18 GB   <- fallback
+  #     + KV cache + overhead                ~5 GB
+  #     = ~23 GB total (9 GB headroom)
+  #
+  # Run `ollama ps` after first load. If PROCESSOR shows "X%/Y% CPU/GPU"
+  # instead of "100% GPU", the Q6 model didn't fit on your specific
+  # hardware - switch to the Q4 fallback. The scanner warns about this
+  # automatically on warmup.
+  model: "batiai/gemma4-31b:q6"
+
+  # Sampling parameters per analysis pass.
+  # Maps to Ollama's 'options' parameter.
+  sampling:
+    individual:
+      temperature: 0.1   # Low for deterministic analysis
+      num_predict: 4096  # max tokens to generate
+      top_p: 0.9
+    grouped:
+      temperature: 0.1
+      num_predict: 6144  # More room for cross-function reasoning
+      top_p: 0.9
+    architecture:
+      temperature: 0.1
+      num_predict: 4096
+      top_p: 0.9
+    judge:
+      temperature: 0.05  # Even lower for verification consistency
+      num_predict: 2048
+      top_p: 0.9
+
+  # Concurrent request limit. On a single RTX 5090 with the 31B model,
+  # 2-3 concurrent works well if you set OLLAMA_NUM_PARALLEL accordingly.
+  max_concurrent_requests: 3
+
+  max_retries: 3
+  retry_backoff_seconds: [2, 5, 15]
+
+  # Per-request timeout (seconds). Long because the 31B model can take
+  # 60+ seconds for complex analysis prompts at low temperature.
+  request_timeout_seconds: 300
+
+  # Keep model loaded in VRAM between requests. Without this, Ollama
+  # unloads after 5 minutes of idle, causing 30+ second cold starts
+  # that murder throughput.
+  keep_alive: "24h"
+
+# ─── Analysis passes to run ───────────────────────────────────
+passes:
+  inventory: true
+  sast: true
+  extraction: true
+  callgraph: true
+
+  individual_analysis:
+    enabled: true
+    # ALL 12 LENSES. Comment out what you don't need.
+    #
+    # For C/C++ projects (i2pd, OpenBSD userspace):
+    #   All except kernel_privilege
+    # For kernel code (OpenBSD kernel, Linux):
+    #   All 12
+    # For Java/Python:
+    #   Drop memory_safety, cpp_safety, integer_safety, kernel_privilege
+    lenses:
+      # Core vulnerability classes (always enable)
+      - memory_safety          # buffer overflow, UAF, double-free, uninit
+      - crypto                 # weak algos, IV reuse, timing, key mgmt
+      - auth_logic             # bypass, TOCTOU, privilege escalation
+      - input_validation       # injection, traversal, deserialization
+      # Systems programming (C/C++ projects)
+      - concurrency            # races, deadlocks, atomicity, signals
+      - cpp_safety             # UB, smart ptrs, iterators, lifetime, RAII
+      - integer_safety         # overflow, truncation, signedness, div-by-zero
+      - resource_management    # leaks (memory, FD, lock), double-free
+      # Network-facing code
+      - network_protocol       # parser bugs, state machines, DoS, deser
+      # Defense in depth
+      - side_channel           # timing, cache, oracles, spectre
+      - error_handling         # unchecked returns, partial failure, cleanup
+      - supply_chain           # hardcoded secrets, insecure defaults
+      # Kernel only (disable for userspace projects)
+      # - kernel_privilege     # copyin/copyout, ioctl, privilege, DMA
+
+  grouped_analysis:
+    enabled: true
+    max_group_tokens: 14000
+
+  architecture_analysis: true
+  judge_verification: true
+  reporting: true
+
+# ─── Risk scoring weights ─────────────────────────────────────
+risk_scoring:
+  handles_user_input: 25
+  dangerous_apis: 20
+  network_io: 15
+  auth_crypto: 15
+  high_in_degree: 10
+  has_sast_findings: 10
+  large_function: 5
+
+# ─── SAST tool paths ──────────────────────────────────────────
+sast:
+  semgrep:
+    enabled: true
+    # Semgrep is installed via pip into this project's venv. By default
+    # we use the bare name "semgrep" and rely on PATH (the venv's bin/
+    # is first on PATH when you run via scripts/run-scan.sh). Override
+    # with an absolute path if you installed semgrep elsewhere (brew,
+    # snap, system-wide pip, etc).
+    binary: semgrep
+    configs:
+      - "auto"
+      - "p/security-audit"
+      - "p/owasp-top-ten"
+      - "p/command-injection"
+    timeout_seconds: 3600
+    max_target_bytes: 5000000
+
+  cflow:
+    enabled: true
+    binary: cflow   # apt install cflow
+
+  bandit:
+    enabled: false
+    binary: bandit  # pip install bandit (in the venv)
+
+# ─── File filtering ───────────────────────────────────────────
+filtering:
+  skip_directories:
+    - .git
+    - node_modules
+    - vendor
+    - third_party
+    - thirdparty
+    - 3rdparty
+    - external
+    - dist
+    - build
+    - out
+    - target
+    - regress
+    - __pycache__
+  skip_test_files: true
+  skip_generated_files: true
+  min_function_tokens: 20
+
+# ─── Output ───────────────────────────────────────────────────
+output:
+  reports_dir: /mnt/nvme/scanner/reports
+  formats:
+    sarif: true
+    html: true
+    json: true
+
+# ─── Resource limits ──────────────────────────────────────────
+limits:
+  # Threads for Pass 1 (SAST) and Pass 2 (tree-sitter extraction).
+  # These are CPU-bound, so set high on beefy rigs (e.g. 24 on a 48-thread
+  # CPU leaves headroom for Ollama's CPU helpers and the orchestrator).
+  # Note: the LLM passes do NOT use these - they're gated by GPU throughput.
+  parser_threads: 24
+  ast_cache_mb: 20480
+  gpu_temp_pause_celsius: 85
+  gpu_temp_abort_celsius: 88
+
+# ─── Logging ──────────────────────────────────────────────────
+logging:
+  level: INFO
+  log_file: /var/log/vuln-scanner/scanner.log
+  log_individual_findings: false
+  progress_interval_seconds: 30
+
+# ─── Debug ────────────────────────────────────────────────────
+debug:
+  # Dump EVERY LLM exchange (success or fail) to debug_dir/<tag>.txt.
+  # The DB is the source of truth; this is just so you can skim raw
+  # LLM output without SQL. On a full scan this produces hundreds of
+  # thousands of files - turn it on for a specific pass/lens, or leave
+  # it off and rely on dump_failures_only.
+  dump_llm_responses: false
+
+  # Always dump FAILED calls under debug_dir/failures/<tag>.txt, even
+  # when dump_llm_responses is off. Cheap (failures are rare once the
+  # model fits in VRAM) and essential for diagnosing "empty findings"
+  # results - you can see exactly what each attempt got back.
+  dump_failures_only: true
+
+  debug_dir: /mnt/nvme/scanner/llm_debug

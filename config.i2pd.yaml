@@ -1,0 +1,202 @@
+# =============================================================
+# Scanner config tuned for i2pd (C++ I2P router implementation).
+#
+# Copy to config.yaml inside the scanner tree and edit target.repo_root
+# to point at your local i2pd clone. Everything else is pre-tuned.
+#
+# Why these choices:
+#   - i2pd is pure C++ with heavy crypto + network protocol parsing.
+#     All 11 C/C++-relevant lenses are enabled; kernel_privilege is
+#     dropped (userspace only).
+#   - Grouped analysis budget bumped to 18K tokens because tunnel
+#     build / lease set / NetDB logic spans long function chains.
+#   - Platform/GUI directories added to skip list (Qt GUI, Windows/Mac
+#     platform code, debian packaging, contrib helpers) so the scan
+#     focuses on libi2pd + libi2pd_client + daemon.
+# =============================================================
+
+# ─── Target ──────────────────────────────────────────────────
+target:
+  repo_root: /path/to/your/i2pd        # <-- EDIT THIS
+  project_name: "i2pd"
+  project_type: generic_cpp
+  languages:
+    - c
+    - cpp
+
+# ─── Database ────────────────────────────────────────────────
+database:
+  path: /dev/shm/vuln_scanner.db
+  snapshot_interval_seconds: 300
+  snapshot_dir: /mnt/nvme/scanner/snapshots
+
+# ─── LLM (Ollama) ────────────────────────────────────────────
+llm:
+  host: "http://127.0.0.1:11434"
+
+  # Q6 default. If `ollama ps` shows CPU/GPU split after warmup,
+  # fall back to: model: "gemma4:31b"  (Q4_K_M, ~18GB).
+  model: "batiai/gemma4-31b:q6"
+
+  sampling:
+    individual:
+      temperature: 0.1
+      # Sized to fit in num_ctx=16384 (VRAM-safe step): typical input
+      # is ~2000 tokens, so 2000 + 13000 + 512 margin = 15512 → rounds to
+      # 16384. KV cache at that size is 1.77 GB (q8_0, 2 slots), model
+      # and compute graph fit fully in 32 GB VRAM. Reasoning chain gets
+      # ~2-4K tokens of that 13K budget, leaving 9-11K for the answer.
+      # On the rare function where reasoning needs more, retry ladder
+      # grows num_predict 2x then 4x, only spilling to RAM at 4x.
+      num_predict: 13000
+      top_p: 0.9
+    grouped:
+      temperature: 0.1
+      # Grouped input can be up to max_group_tokens=9000, so output
+      # budget shrinks to keep total in the 16K step: 9000 + 6000 + 512 = 15512.
+      num_predict: 6000
+      top_p: 0.9
+    architecture:
+      temperature: 0.1
+      num_predict: 13000
+      top_p: 0.9
+    judge:
+      temperature: 0.05
+      num_predict: 6000
+      top_p: 0.9
+
+  max_concurrent_requests: 2
+  max_retries: 3
+  retry_backoff_seconds: [2, 5, 15]
+  request_timeout_seconds: 300
+  keep_alive: "24h"
+
+  # Reasoning stays ENABLED. Thinking chain fits in num_predict=14000
+  # for ~99% of functions. The few that need more trigger the retry
+  # ladder which escalates into the 32K/65K ctx zones as last resort.
+  think: true
+
+# ─── Passes ──────────────────────────────────────────────────
+passes:
+  inventory: true
+  sast: true
+  extraction: true
+  callgraph: true
+
+  individual_analysis:
+    enabled: true
+    # i2pd-relevant lenses. Core CVE classes + C++ specifics +
+    # network/crypto/concurrency. kernel_privilege OMITTED (userspace).
+    lenses:
+      - memory_safety        # buffer overflow, UAF, double-free, uninit
+      - crypto               # ECIES, ElGamal, AES, signatures, IV reuse
+      - auth_logic           # router-info verification, signature bypass
+      - input_validation     # I2NP message parsing, TCP/UDP packet parsing
+      - concurrency          # races in the thread pool / timer / transport code
+      - cpp_safety           # shared_ptr misuse, iterator invalidation, RAII
+      - integer_safety       # length/offset math in protocol parsers
+      - resource_management  # FDs, sockets, timers, TLS contexts
+      - network_protocol     # I2NP, NTCP2, SSU2 state machines
+      - side_channel         # timing in signature verification, key compare
+      - error_handling       # openssl return checks, partial reads
+      # - supply_chain       # enable if you want hardcoded-secret hunting
+
+  grouped_analysis:
+    enabled: true
+    # Kept under the 16K num_ctx ceiling minus num_predict(6144) minus
+    # system-prompt overhead. 9000 input + 6144 output + ~1000 sys = 16144,
+    # fits. Larger groups get trimmed by the retry ladder at a quality
+    # cost. If you've verified Q6 fits at num_ctx=32K on your box (rare),
+    # you can raise this and the _CTX_LADDER ceiling in llm_client.py.
+    max_group_tokens: 9000
+
+  architecture_analysis: true
+  judge_verification: true
+  reporting: true
+
+# ─── Risk scoring ────────────────────────────────────────────
+# Network-facing service: bump network_io and input-handling weights.
+risk_scoring:
+  handles_user_input: 25
+  dangerous_apis: 20
+  network_io: 20          # bumped from 15 - most i2pd code is network-adjacent
+  auth_crypto: 20         # bumped from 15 - crypto is core to i2pd
+  high_in_degree: 10
+  has_sast_findings: 10
+  large_function: 5
+
+# ─── SAST ────────────────────────────────────────────────────
+sast:
+  semgrep:
+    enabled: true
+    binary: semgrep
+    configs:
+      - "auto"
+      - "p/security-audit"
+      - "p/cpp"                  # C++-specific rules
+      - "p/command-injection"
+    timeout_seconds: 3600
+    max_target_bytes: 5000000
+
+  cflow:
+    enabled: true
+    binary: cflow
+
+  bandit:
+    enabled: false               # no Python in i2pd
+
+# ─── Filtering ───────────────────────────────────────────────
+filtering:
+  skip_directories:
+    # Standard skips
+    - .git
+    - build
+    - .build
+    - out
+    - dist
+    - __pycache__
+    # i2pd-specific: platform code and packaging we don't need to audit
+    - Win32               # Windows-specific service wrapper
+    - Windows             # Windows build files
+    - Mac
+    - android
+    - ios
+    - qt                  # Qt GUI wrapper (not security-critical core)
+    - debian              # Debian packaging
+    - contrib             # Helper scripts, not runtime code
+    - docs
+    - tests               # Unit tests (also covered by skip_test_files)
+    - example
+    - examples
+  skip_test_files: true
+  skip_generated_files: true
+  min_function_tokens: 20
+
+# ─── Output ──────────────────────────────────────────────────
+output:
+  reports_dir: /mnt/nvme/scanner/reports/i2pd
+  formats:
+    sarif: true
+    html: true
+    json: true
+
+# ─── Limits ──────────────────────────────────────────────────
+limits:
+  # 48-thread CPU - use a good chunk for the CPU-bound Phase A passes
+  parser_threads: 24
+  ast_cache_mb: 20480
+  gpu_temp_pause_celsius: 85
+  gpu_temp_abort_celsius: 88
+
+# ─── Logging ─────────────────────────────────────────────────
+logging:
+  level: INFO
+  log_file: /var/log/vuln-scanner/i2pd-scan.log
+  log_individual_findings: false
+  progress_interval_seconds: 30
+
+# ─── Debug ───────────────────────────────────────────────────
+debug:
+  dump_llm_responses: false         # on for a full 100K+ file debug firehose
+  dump_failures_only: true          # always keep this on
+  debug_dir: /mnt/nvme/scanner/llm_debug/i2pd
