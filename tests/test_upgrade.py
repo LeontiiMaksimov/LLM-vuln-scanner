@@ -969,6 +969,16 @@ class TestEvidence(unittest.TestCase):
         self.assertIsNone(quote_in_code("", code))
         self.assertIsNone(quote_in_code("memcpy(buf, p, n);", None))
 
+    def test_quote_is_placed_on_its_source_lines(self):
+        from scanner.evidence import quote_line_range
+        code = "int f(char *p, size_t n) {\n    char buf[8];\n    memcpy(buf, p, n);\n}"
+        self.assertEqual(quote_line_range("memcpy( buf,p,n );", code, 40), (42, 42))
+        self.assertEqual(quote_line_range("char buf[8];\n...\nmemcpy(buf, p, n);", code, 40),
+                         (41, 42))
+        # Re-wrapped across lines by the model.
+        self.assertEqual(quote_line_range("char buf[8]; memcpy(buf, p, n);", code, 1), (2, 3))
+        self.assertIsNone(quote_line_range("strcpy(buf, p);", code, 40))
+
 
 class TestStoreFindings(unittest.TestCase):
 
@@ -1037,6 +1047,75 @@ class TestStoreFindings(unittest.TestCase):
         row = self.db.execute("SELECT function_id, quote_verified FROM llm_findings "
                               "WHERE id = ?", ids).fetchone()
         self.assertEqual(tuple(row), (1, 1))
+
+    def test_lines_come_from_the_verified_quote_not_the_models_count(self):
+        # The body is shown without line numbers; two different overflows
+        # in one function, both "located" by the model on the whole
+        # function, used to overlap and be merged into one.
+        from scanner.analyzer import store_findings
+        body = ("void f(char *p, char *q) {\n    char a[8], b[8];\n"
+                "    strcpy(a, p);\n    log(\"x\");\n    strcpy(b, q);\n}")
+        self.db.execute("UPDATE functions SET body = ?, end_line = 15 WHERE id = 1", (body,))
+        first = store_findings(self.db, 4, "memory_safety", 1, None,
+                               self.finding(vulnerable_code="strcpy(a, p);",
+                                            affected_lines="10:15"), code_shown=body)
+        second = store_findings(self.db, 4, "input_validation", 1, None,
+                                self.finding(vulnerable_code="strcpy(b, q);",
+                                             affected_lines="10:15"), code_shown=body)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1, "a different bug in the same function is kept")
+        lines = [r[0] for r in self.db.execute(
+            "SELECT affected_lines FROM llm_findings ORDER BY id")]
+        self.assertEqual(lines, ["12:12", "14:14"])
+
+    def test_confidence_scales(self):
+        from scanner.analyzer import _coerce_confidence
+        self.assertEqual(_coerce_confidence(1), 100)      # JSON `1` means 1.0
+        self.assertEqual(_coerce_confidence(0.85), 85)
+        self.assertEqual(_coerce_confidence("0.85"), 85)
+        self.assertEqual(_coerce_confidence("85%"), 85)
+        self.assertEqual(_coerce_confidence(70), 70)
+        self.assertEqual(_coerce_confidence("high"), 50)
+        self.assertEqual(_coerce_confidence(None), 50)
+
+
+class TestPromptText(unittest.TestCase):
+    """What the model reads must say what the code means."""
+
+    def test_no_control_characters_from_unescaped_examples(self):
+        from scanner.prompts import system_prompts
+        for name in dir(system_prompts):
+            text = getattr(system_prompts, name)
+            if name.isupper() and isinstance(text, str):
+                bad = [c for c in text if ord(c) < 32 and c not in "\n\t"]
+                self.assertEqual(bad, [], name)
+        self.assertIn(r"C escapes (\n, \x41)", system_prompts.HARNESS_WRITER)
+        self.assertIn(r"C escapes like \x00", system_prompts.HYPOTHESIS_SEEDS)
+
+    def test_harness_prompts_state_the_libfuzzer_contract(self):
+        from scanner.prompts.system_prompts import CRASH_TRIAGE, HARNESS_WRITER
+        for phrase in ("LLVMFuzzerInitialize", "must return 0", "never write to it",
+                       "Do not define main()"):
+            self.assertIn(phrase, HARNESS_WRITER)
+        self.assertIn("a leak of memory\n  the harness allocated", CRASH_TRIAGE)
+
+    def test_judge_is_not_told_that_agreeing_lenses_make_a_bug_real(self):
+        from scanner.prompts.system_prompts import JUDGE
+        from scanner.prompts.user_prompts import build_judge_prompt
+        prompt = build_judge_prompt(
+            finding={"cwe": "CWE-120", "description": "d"}, function_body="f();",
+            file_path="a.c", imports="",
+            other_findings_on_function=[{"lens": "crypto", "cwe": "CWE-327",
+                                         "description": "x"}])
+        self.assertIn("weak evidence", JUDGE)
+        self.assertNotIn("more likely real", prompt)
+        self.assertIn("weak evidence", prompt)
+
+    def test_crypto_lens_accepts_modern_i2p_algorithms(self):
+        from scanner.prompts.system_prompts import CRYPTO, SIDE_CHANNEL
+        self.assertNotIn("flag any other algorithm", CRYPTO)
+        self.assertIn("ECIES-X25519", CRYPTO)
+        self.assertIn("ECIES-X25519", SIDE_CHANNEL)
 
 
 # ═══════════════════════════════════════════════════════════════

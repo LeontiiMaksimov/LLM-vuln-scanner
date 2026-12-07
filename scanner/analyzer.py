@@ -55,7 +55,7 @@ from scanner.context import (
 )
 from scanner.db import CheckpointTracker
 from scanner.evidence import (
-    SEVERITY_RANK, cwe_family, parse_line_range, quote_in_code,
+    SEVERITY_RANK, cwe_family, parse_line_range, quote_in_code, quote_line_range,
 )
 from scanner.llm_client import LLMRouter, LLMUnavailableError, call_failed
 from scanner.prompts.system_prompts import (
@@ -77,14 +77,19 @@ UNVERIFIED_QUOTE_CONFIDENCE = 30
 # ─── Storing findings ────────────────────────────────────────
 
 def _coerce_confidence(value) -> int:
-    """Models return 0.0-1.0 floats or 0-100 numbers; store 0-100 ints."""
-    if isinstance(value, bool):
+    """Models return 0.0-1.0 numbers (JSON `1` as well as `1.0`, and
+    sometimes as a string) or 0-100 numbers; store 0-100 ints."""
+    if isinstance(value, bool) or value is None:
         return 50
-    if isinstance(value, float) and value <= 1.0:
-        return int(value * 100)
-    if isinstance(value, (int, float)):
-        return max(0, min(100, int(value)))
-    return 50
+    try:
+        number = float(str(value).strip().rstrip('%'))
+    except ValueError:
+        return 50
+    if number != number:          # NaN
+        return 50
+    if number <= 1.0:
+        number *= 100
+    return max(0, min(100, int(number)))
 
 
 def _coerce_severity(value) -> str:
@@ -182,6 +187,14 @@ def store_findings(
         quote_ok = quote_in_code(quote, finding_code)
         if quote_ok is False:
             confidence = min(confidence, UNVERIFIED_QUOTE_CONFIDENCE)
+        elif quote_ok and finding_function is not None:
+            # Where the verified quote sits beats the model's count of
+            # lines it was shown without numbers.
+            row = db.execute("SELECT start_line FROM functions WHERE id = ?",
+                             (finding_function,)).fetchone()
+            placed = row and row[0] and quote_line_range(quote, finding_code, row[0])
+            if placed:
+                affected_lines = f"{placed[0]}:{placed[1]}"
 
         duplicate = _find_duplicate(db, finding_function, cwe, affected_lines, quote)
         if duplicate is not None and origin == 'llm':

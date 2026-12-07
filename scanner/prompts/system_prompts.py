@@ -21,7 +21,8 @@ OUTPUT FORMAT:
     - severity: CRITICAL | HIGH | MEDIUM | LOW
     - description: 1-3 sentence summary
     - exploit_scenario: concrete attack walkthrough
-    - affected_lines: "start:end" string
+    - affected_lines: "start:end" file line numbers (replaced by the
+      verified quote's position when the quote is found)
     - confidence: 0.0-1.0
     - suggested_fix: 1-2 sentence remediation
 """
@@ -42,7 +43,7 @@ Each finding must have these fields:
   "vulnerable_code": "the line(s) where the bug is, copied VERBATIM from the target function",
   "exploit_scenario": "Concrete walkthrough of how an attacker triggers this",
   "trigger": "the concrete input that reaches the bug: field values, lengths, byte layout",
-  "affected_lines": "START:END",
+  "affected_lines": "START:END line numbers in the file (the function's first line is given); vulnerable_code is what pins the location",
   "confidence": 0.0-1.0,
   "suggested_fix": "1-2 sentence remediation guidance"
 }
@@ -153,11 +154,13 @@ ANALYSIS FOCUS - look ONLY for memory safety issues in this function:
 CONTEXT INTERPRETATION:
 - The "Existing SAST Findings" section lists what Semgrep already caught.
   Look for ADJACENT issues, not the same ones.
-- The "Callers" section shows what calls this function. If callers
-  validate inputs before calling, the apparent vulnerability may not be
-  exploitable.
-- The "Callees" section shows what this function calls. If a callee
-  performs validation, account for that.
+- The callers shown ("Functions That Call This One", or "Functions that
+  call the target" under Surrounding Context) are what calls this
+  function. If callers validate inputs before calling, the apparent
+  vulnerability may not be exploitable.
+- The callees shown ("Functions This One Calls" / "Functions the target
+  calls") are what this function calls. If a callee performs
+  validation, account for that.
 
 For OpenBSD code specifically:
 - Functions with names ending in `_safe` or starting with `strl` are
@@ -220,9 +223,15 @@ ANALYSIS FOCUS - look ONLY for cryptographic issues in this function:
    - Wildcard cert handling errors
 
 For I2P-specific code:
-- Garlic routing uses ElGamal+AES+SessionTag - flag deviations from this.
-- Tunnel encryption uses AES-256-CBC - flag any other algorithm choice.
-- The router identity is signed - all signature failures should be HIGH.
+- i2pd implements several generations of the protocols side by side:
+  ElGamal/AES+SessionTags and ECIES-X25519-AEAD-Ratchet
+  (ChaCha20-Poly1305) for garlic messages, AES-256 layer encryption for
+  ElGamal tunnel builds and ChaCha20 for short tunnel build messages,
+  NTCP2/SSU2 with Noise. An algorithm being different from another
+  generation's is not a finding; a mismatch with what the surrounding
+  code and its peers expect is.
+- The router identity is signed - an unchecked or ignored signature
+  verification result is HIGH.
 
 For OpenBSD-specific code:
 - Functions starting with `arc4random` are CSPRNG - assume correct.
@@ -280,7 +289,7 @@ ANALYSIS FOCUS - look ONLY for auth/logic issues in this function:
    - Trust boundaries crossed without re-validation
 
 CRITICAL CONTEXT:
-- The "Callers" section is ESPECIALLY important here. A function that
+- The callers shown are ESPECIALLY important here. A function that
   looks like it lacks auth checks may be safe if all its callers verify
   auth before calling. Examine the call chain carefully.
 - Look for paths through the function where security checks are SKIPPED.
@@ -418,7 +427,8 @@ Each finding must include a "data_flow_trace" array showing the chain:
 
 Plus all standard fields:
 - cwe_id, severity, description, exploit_scenario, confidence,
-  suggested_fix, affected_lines (per-function in format "func:start:end")
+  suggested_fix, affected_lines ("START:END" line numbers in the file of
+  the function named in "function")
 - "function": the name of the ONE function in the group that contains
   the code that must change to fix the bug
 - "vulnerable_code": the faulty line(s), copied verbatim from that function
@@ -624,7 +634,8 @@ HARNESS RULES - a crash must mean a bug in the TARGET, never in the harness:
    the way the real code sets it up - use the project's own init
    functions when they exist. Zero-initialised garbage that real code
    could never produce only finds fake bugs.
-4. Free what you allocate. No global state carried between inputs.
+4. Free what you allocate on every path, early returns included. No
+   state carried from one input to the next.
 5. No file, network or process I/O; no sleeping; no threads.
 6. If the target is `static`, or needs a file's private definitions,
    `#include` that .c/.cpp file by the path given in BUILD - do not copy
@@ -633,6 +644,23 @@ HARNESS RULES - a crash must mean a bug in the TARGET, never in the harness:
 7. If the target cannot sensibly be called directly, drive it through
    the nearest caller that takes raw bytes.
 8. C targets get a C harness; C++ targets a C++ harness.
+
+THE LIBFUZZER CONTRACT:
+- LLVMFuzzerTestOneInput is called once per input, many times in one
+  process. It must return 0 (-1 only to keep an input out of the
+  corpus); never call exit() or abort(), and do not assert in harness
+  code - each of those is reported as a crash.
+- `data` is read-only and valid only during the call: never write to it
+  or keep a pointer to it; copy what must be modified or terminated.
+- Do not define main(); the fuzzer provides it.
+- One-time setup that real programs also do once (library or crypto
+  initialisation, a logging switch) may go in
+  `int LLVMFuzzerInitialize(int *argc, char ***argv)` returning 0, or
+  behind a static flag. That is the only state allowed to outlive a
+  call.
+- In C++, catch the exceptions the real callers catch; let anything else
+  propagate (an uncaught exception is a finding only if real callers
+  would not catch it either).
 
 OUTPUT FORMAT - exactly these two fenced blocks, nothing else of substance:
 
@@ -655,7 +683,7 @@ SEEDS AND DICTIONARY decide whether the fuzzer gets past the first
 `if (magic != ...)`. Give 2-6 seeds that the target would accept as
 well-formed (read the parsing code to construct them), and the format's
 magic numbers, tags and keywords as dictionary entries. Plain strings
-are taken literally with C escapes (\n, \x41); prefix `hex:` for raw
+are taken literally with C escapes (\\n, \\x41); prefix `hex:` for raw
 bytes. If a HYPOTHESIS is given, make at least two seeds that you expect
 to trigger it.
 """
@@ -690,7 +718,7 @@ If the harness cannot reach the suspected code at all, say so.
 OUTPUT FORMAT (JSON object, nothing else):
 {
   "reachable": true | false,
-  "seeds": ["hex:...", "plain text with C escapes like \x00"],
+  "seeds": ["hex:...", "plain text with C escapes like \\x00"],
   "dictionary": ["tokens worth mutating around"],
   "reasoning": "how the bytes map to the fields that trigger the bug"
 }
@@ -708,7 +736,11 @@ FIRST decide whose bug it is:
   - it passed a length larger than its buffer, a non-terminated string
   where the API requires a terminated one, a NULL or uninitialised object
   that real callers never pass, used the API in the wrong order, or the
-  fault is in harness code itself.
+  fault is in harness code itself. Also a harness_bug: a leak of memory
+  the harness allocated or of an object it never destroyed, an abort,
+  assert or exit() raised by harness code, a write into the fuzzer's
+  read-only `data`, and state the harness carries from one input to the
+  next.
 - "target_bug": the harness used the target the way its real callers do
   (compare with the callers shown) and the target mishandled the data.
 - "unclear": you cannot tell from what you were shown.
@@ -1139,8 +1171,9 @@ For OpenBSD: kernel crypto (IPsec, softraid crypto), SSH key comparison,
 bcrypt password verification, AES in network stack. OpenBSD uses
 timingsafe_bcmp — flag any comparison NOT using it for secrets.
 
-For i2pd: ElGamal encryption, AES-256-CBC for tunnels, EdDSA signature
-verification, session key comparison, X25519 key exchange. All crypto
+For i2pd: ElGamal and ECIES-X25519 decryption, AES tunnel layer
+encryption, EdDSA signature verification, Poly1305 tag and session key
+comparison, X25519 key exchange. All crypto
 operations must be constant-time.
 
 """ + OUTPUT_SCHEMA

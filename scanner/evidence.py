@@ -188,6 +188,58 @@ def quote_in_code(quote: Optional[str], code: Optional[str]) -> Optional[bool]:
     return any(ln in haystack for ln in lines)
 
 
+def quote_line_range(quote: Optional[str], code: Optional[str],
+                     first_line: int) -> Optional[tuple[int, int]]:
+    """
+    The source lines a quote occupies in `code`, whose first line is
+    `first_line` in the file; None when the quote cannot be placed.
+
+    The model is shown function bodies without line numbers, so the
+    numbers it gives are counted (often miscounted) by hand. The quote
+    is checked against the code anyway, and where it sits gives the
+    lines for certain. Matching follows quote_in_code: whitespace does
+    not count, and with a multi-line quote any of its lines that occur
+    are used.
+    """
+    if not quote or not code:
+        return None
+    quote = quote.strip().strip('`')
+    # Normalised code, and the line each of its characters is on.
+    chars: list[str] = []
+    line_of: list[int] = []
+    for number, text in enumerate(code.split('\n')):
+        for ch in _normalize(text):
+            chars.append(ch)
+            line_of.append(number)
+    haystack = ''.join(chars)
+    if not haystack:
+        return None
+
+    def span(needle: str, start: int = 0) -> Optional[tuple[int, int]]:
+        at = haystack.find(needle, start)
+        if at < 0:
+            return None
+        return at, at + len(needle) - 1
+
+    whole = _normalize(quote)
+    found = span(whole) if len(whole) >= 4 else None
+    if found is None:
+        hits = []
+        pos = 0
+        for ln in quote.splitlines():
+            ln = _normalize(ln)
+            if len(ln) < 8 or ln in ('...', '/*...*/'):
+                continue
+            hit = span(ln, pos) or span(ln)
+            if hit:
+                hits.append(hit)
+                pos = hit[1] + 1
+        if not hits:
+            return None
+        found = min(h[0] for h in hits), max(h[1] for h in hits)
+    return first_line + line_of[found[0]], first_line + line_of[found[1]]
+
+
 def parse_line_range(text: Optional[str]) -> Optional[tuple[int, int]]:
     """Parse the model's "START:END" / "START-END" / "N" line references."""
     if not text:

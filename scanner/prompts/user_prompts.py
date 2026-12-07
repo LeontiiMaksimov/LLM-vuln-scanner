@@ -485,7 +485,8 @@ def build_judge_prompt(
         file_path: the file location
         imports: file imports (provides context)
         other_findings_on_function: other findings on the same function -
-            if multiple lenses agree, that's evidence of a real issue
+            listed to keep the judge on this finding (agreement between
+            lenses is weak evidence; the JUDGE system prompt says so too)
     """
     parts: list[str] = []
 
@@ -539,7 +540,9 @@ def build_judge_prompt(
                 f"{of.get('description', '')[:150]}"
             )
         parts.append(
-            "\nFindings confirmed by MULTIPLE lenses are more likely real."
+            "\nThey are listed so that you judge THIS finding and not a "
+            "neighbouring one. Agreement between lenses is weak evidence: "
+            "they read the same code with the same blind spots."
         )
 
     parts.append(

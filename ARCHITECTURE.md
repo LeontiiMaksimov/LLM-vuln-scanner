@@ -285,7 +285,11 @@ Group size scales with the window as well (`scale_to_context`).
 Each finding must quote the vulnerable code. The quote is compared with
 the code the model was shown. A finding whose quote is not there is kept
 but capped in confidence and marked; a finding whose quote is there is
-"quote-verified", which matters to the judge below.
+"quote-verified", which matters to the judge below. Function bodies are
+shown without line numbers, so a verified finding's `affected_lines` are
+taken from where its quote sits in the file rather than from the
+model's count; two different bugs of one class in one function are then
+not merged as one because the model gave both the whole function.
 
 ### The judge refutes
 
