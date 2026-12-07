@@ -654,6 +654,53 @@ class TestFuzzingScan(EndToEndCase):
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
+    def test_auto_mode_closure_on_a_configured_tree(self):
+        """
+        What auto mode met in openssh-portable: sources that need a
+        generated config.h (setup_commands run the configure step in auto
+        mode too), a function defined in two files of which one is
+        compiled empty by an #ifdef (digest-libc.c / digest-openssl.c),
+        a global variable rather than a function (sshkey_*_impl tables),
+        and an added source whose header sits next to it.
+        """
+        shutil.rmtree(self.repo)
+        files = {
+            "configure.sh": "echo '#define WITH_FAST 1' > config.h\n",
+            "include/api.h": "int api(unsigned long n);\n",
+            "fuzz/api_fuzz.c": (
+                "#include <stdint.h>\n#include <stddef.h>\n#include \"api.h\"\n"
+                "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)\n"
+                "{ return api(n) < 0; }\n"),
+            "src/api.c": (
+                "#include \"config.h\"\n#include \"api.h\"\n"
+                "int pick(int); int util(int); extern const int table[4];\n"
+                "int api(unsigned long n) { return pick((int)n) + table[n % 4] + util(1); }\n"),
+            "src/impl_a.c": "#include \"config.h\"\n#ifndef WITH_FAST\n"
+                            "int pick(int x) { return x; }\n#endif\n",
+            "src/impl_b.c": "#include \"config.h\"\n#ifdef WITH_FAST\n"
+                            "int pick(int x) { return x + 1; }\n#endif\n",
+            "src/table.c": "const int table[4] = {1, 2, 3, 4};\n",
+            "src/lib/util.c": "#include \"util_internal.h\"\n"
+                              "int util(int x) { return x + UTIL_BIAS; }\n",
+            "src/lib/util_internal.h": "#define UTIL_BIAS 3\n",
+        }
+        for name, text in files.items():
+            path = os.path.join(self.repo, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        for root, dirs, names in os.walk(self.repo):
+            os.chmod(root, 0o755)
+        config = self.make_config(fuzzing={"build": {
+            "mode": "auto", "setup_commands": ["sh configure.sh"]}})
+        self.require_toolchain(config)
+        code = asyncio.run(scanner_main.run_test_build(config))
+        console = scanner_main.console.file.getvalue()
+        self.assertEqual(code, 0, console[-3000:])
+        self.assertIn("OK   fuzz/api_fuzz.c", console)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "config.h")),
+                         "the configure step ran in a copy")
+
     def test_recipe_build_links_harnesses_against_the_projects_own_build(self):
         """build.mode recipe: `make` in a copy of the repo, then link."""
         self.server.stop()

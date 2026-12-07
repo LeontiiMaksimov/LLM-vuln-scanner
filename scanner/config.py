@@ -430,8 +430,10 @@ class FuzzBuildConfig:
     include_dirs: list[str] = field(default_factory=list)
     # Extra source files always compiled in (auto mode), repo-relative.
     extra_sources: list[str] = field(default_factory=list)
-    # recipe mode: shell commands run once, in the build tree, with
-    # CC/CXX/CFLAGS/CXXFLAGS/FUZZ_CFLAGS exported.
+    # Shell commands run once, in the build tree (a copy of the
+    # repository), with CC/CXX/CFLAGS/CXXFLAGS/LIB_FUZZING_ENGINE/SRC/OUT
+    # exported. recipe mode: the project build. auto mode: optional,
+    # typically just the configure step that generates config.h.
     setup_commands: list[str] = field(default_factory=list)
     setup_timeout_seconds: int = 3600
     # Arguments appended to every harness link line. Recipe mode: the

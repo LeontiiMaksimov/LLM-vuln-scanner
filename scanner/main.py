@@ -1285,7 +1285,7 @@ async def run_test_build(config: Config, harness: str = "") -> int:
         console.print(escape(builder.prepare_error), markup=False, highlight=False)
         console.print("Fix fuzzing.build.setup_commands and rerun --test-build.")
         return 4
-    if config.fuzzing.build.mode == 'recipe':
+    if config.fuzzing.build.mode == 'recipe' or config.fuzzing.build.setup_commands:
         console.print(f"[green]Recipe OK[/] (build tree: {escape(builder.source_root)})")
     if not harnesses:
         console.print(

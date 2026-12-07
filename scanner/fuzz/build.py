@@ -69,11 +69,12 @@ FATAL_UBSAN_CHECKS = "bounds,vla-bound,integer-divide-by-zero,unreachable,builti
 COMMON_FLAGS = ["-g", "-O1", "-fno-omit-frame-pointer",
                 "-fno-optimize-sibling-calls"]
 
-MAX_CLOSURE_ROUNDS = 8
+MAX_CLOSURE_ROUNDS = 12
 MAX_SOURCES = 60
 
 _UNDEFINED_SYMBOL = re.compile(
     r"undefined (?:reference to|symbol:?)\s+[`']?([^'`\n]+?)'?\s*$", re.MULTILINE)
+_MULTIPLE_DEFINITION = re.compile(r"multiple definition of [`']([^'`\n]+)'")
 _MISSING_HEADER = re.compile(
     r"fatal error: '([^']+)' file not found")
 _HEADER_EXTENSIONS = ('.h', '.hpp', '.hh', '.hxx', '.inc', '.def')
@@ -108,6 +109,7 @@ class Builder:
         self.cc = shutil.which(self.cfg.cc) or self.cfg.cc
         self.cxx = shutil.which(self.cfg.cxx) or self.cfg.cxx
         self._header_index: Optional[dict[str, list[str]]] = None
+        self._source_texts: Optional[dict[str, str]] = None
         self._prepared = False
         self.prepare_error = ""
         # Recipe mode: where setup commands may leave finished fuzzers
@@ -164,12 +166,15 @@ class Builder:
 
     async def prepare(self, scratch_dir: str) -> bool:
         """
-        Recipe mode: copy the repository (unless copy_repo is off) and
-        run the setup commands once. A stamp file makes this a no-op on
-        a resumed scan with unchanged commands. Returns False (with
-        prepare_error set) if a command fails.
+        Recipe mode, or auto mode with setup_commands: copy the
+        repository (unless copy_repo is off) and run the setup commands
+        once. In auto mode that is typically just the configure step: it
+        generates config.h and friends, and the closure then compiles
+        the sources it needs from the configured copy. A stamp file
+        makes this a no-op on a resumed scan with unchanged commands.
+        Returns False (with prepare_error set) if a command fails.
         """
-        if self._prepared or self.cfg.mode != "recipe":
+        if self._prepared or (self.cfg.mode != "recipe" and not self.cfg.setup_commands):
             self._prepared = True
             return True
 
@@ -389,6 +394,12 @@ class Builder:
             os.path.join(self.source_root, s))]
 
         include_dirs = self._initial_include_dirs(compile_list, textual, harness_path)
+        # Project objects compiled in an earlier round of this build are
+        # reused (build.sh skips an object that exists); none survive
+        # from an earlier build, whose tree or flags may differ.
+        shutil.rmtree(os.path.join(work_dir, "obj"), ignore_errors=True)
+        initial = len(compile_list)
+        excluded: set[str] = set()
         result = BuildResult(False)
         for _ in range(MAX_CLOSURE_ROUNDS):
             result = await self._run_build(
@@ -402,11 +413,30 @@ class Builder:
                     include_dirs.append(directory)
                     progressed = True
             if not progressed:
+                # A file the closure added defines something a file
+                # already in the build does too (two implementations of
+                # one interface): take the later one out again.
+                for symbol in dict.fromkeys(_MULTIPLE_DEFINITION.findall(result.output)):
+                    added = [src for src in compile_list[initial:]
+                             if src in self._files_defining(symbol)]
+                    if added and len([src for src in compile_list
+                                      if src in self._files_defining(symbol)]) > 1:
+                        compile_list.remove(added[-1])
+                        excluded.add(added[-1])
+                        progressed = True
+            if not progressed:
                 for symbol in dict.fromkeys(_UNDEFINED_SYMBOL.findall(result.output)):
-                    source = self._source_defining(symbol, compile_list, textual)
+                    source = self._source_defining(symbol, compile_list,
+                                                   textual | excluded)
                     if source and source not in compile_list \
                             and len(compile_list) < MAX_SOURCES:
                         compile_list.append(source)
+                        # Its own directory, as for the initial sources:
+                        # otherwise each such file costs a round just to
+                        # find its "foo.h" next to it.
+                        directory = os.path.dirname(source) or "."
+                        if directory not in include_dirs:
+                            include_dirs.append(directory)
                         progressed = True
             if not progressed:
                 break
@@ -498,7 +528,10 @@ class Builder:
                 # libFuzzer provides main(); the project's own must not clash.
                 command.append(f"-Dmain=scanner_renamed_main_{index}")
             command += ["-c", path, "-o", obj]
-            lines.append(" ".join(shlex.quote(part) for part in command))
+            line = " ".join(shlex.quote(part) for part in command)
+            # The harness is always compiled; a project object left by an
+            # earlier closure round (or run of this script) is reused.
+            lines.append(f"test -f {obj} || {line}" if is_project else line)
             objects.append(obj)
 
         link = [self.cxx if any_cpp else self.cc, *self.link_flags(), *objects]
@@ -549,9 +582,19 @@ class Builder:
             and os.path.isfile(os.path.join(self.source_root, r[0]))
         ]
         if not candidates:
+            # Not a function: a global variable (openssh-portable's
+            # sshkey_*_impl tables, a C++ static member).
+            candidates = [p for p in self._files_defining_variable(name)
+                          if p not in textual]
+        # A file already compiled in that "defines" the name did not
+        # provide the symbol: its definition is #ifdef'd out in this
+        # configuration (openssh-portable: ssh_digest_alg_name is in both
+        # digest-libc.c and digest-openssl.c, one of them compiled empty),
+        # or it is static there. Try another definition instead of
+        # giving up.
+        candidates = [c for c in candidates if c not in have]
+        if not candidates:
             return None
-        if any(c in have for c in candidates):
-            return None       # already compiled in; the symbol is something else
         # Prefer the definition nearest to what is already being built.
         anchors = [os.path.dirname(p) for p in [*have, *textual]] or [""]
 
@@ -561,6 +604,37 @@ class Builder:
                        if directory and a else 0 for a in anchors)
 
         return max(sorted(candidates), key=closeness)
+
+    def _files_defining(self, symbol: str) -> set[str]:
+        """Project sources that define function `symbol` (bare name)."""
+        name = re.sub(r'\(.*$', '', symbol).strip().rsplit('::', 1)[-1].strip()
+        return {r[0] for r in self.db.execute(
+            "SELECT fi.path FROM functions f JOIN files fi ON f.file_id = fi.id "
+            "WHERE f.name = ? OR substr(f.name, -length(?) - 2) = '::' || ?",
+            (name, name, name))}
+
+    def _files_defining_variable(self, name: str) -> list[str]:
+        """Project sources with a file-scope definition of variable `name`."""
+        if self._source_texts is None:
+            self._source_texts = {}
+            for (path,) in self.db.execute(
+                    "SELECT path FROM files WHERE language IN ('c', 'cpp') "
+                    "AND is_test = 0 AND is_generated = 0"):
+                if not path.lower().endswith(SOURCE_EXTENSIONS):
+                    continue
+                try:
+                    with open(os.path.join(self.source_root, path), 'r',
+                              encoding='utf-8', errors='replace') as f:
+                        self._source_texts[path] = f.read(2_000_000)
+                except OSError:
+                    continue
+        # At the start of a line, not extern, then the name followed by
+        # an initialiser, an array bound or the end of the declaration.
+        definition = re.compile(
+            r'^(?!extern\b|static\b|typedef\b|#)[A-Za-z_][\w \t\*:<>,]*?\b'
+            + re.escape(name) + r'\s*(?:=|\[|;|\{)', re.MULTILINE)
+        return sorted(path for path, text in self._source_texts.items()
+                      if name in text and definition.search(text))
 
     def _dir_for_header(self, header: str) -> Optional[str]:
         """The include directory that makes `#include "<header>"` resolve."""
