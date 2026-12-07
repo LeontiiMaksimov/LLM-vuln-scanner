@@ -247,7 +247,10 @@ def run_cflow(
     BATCH = 200
     for i in range(0, len(c_files), BATCH):
         batch = c_files[i:i + BATCH]
-        cmd = [binary, '--format=posix', '--all'] + batch
+        # GNU output format (cflow's default), which is what
+        # _parse_cflow_output reads; --format=posix prints
+        # "1 main: int (void), <a.c 3>", which it does not.
+        cmd = [binary, '--all'] + batch
 
         try:
             result = subprocess.run(
@@ -261,6 +264,9 @@ def run_cflow(
 
         if result.returncode == 0:
             edges += _parse_cflow_output(result.stdout, db)
+        else:
+            logger.warning("cflow failed on %d files: %s", len(batch),
+                           result.stderr.strip()[:300])
 
     db.commit()
     return edges
@@ -270,11 +276,13 @@ def _parse_cflow_output(output: str, db: sqlite3.Connection) -> int:
     """
     Parse cflow POSIX output format and insert resolved edges.
 
-    POSIX format (--format=posix):
+    GNU format (cflow's default):
         main() <int main (int argc, char **argv) at main.c:10>:
             init_logging() <void init_logging () at log.c:42>
             parse_args() <int parse_args (int, char **) at args.c:55>
                 validate_arg() <int validate_arg (char *) at args.c:23>
+            walk() <int walk (int n) at w.c:5> (R):
+                walk() <int walk (int n) at w.c:5> (recursive: see 5)
 
     Indentation indicates call depth (4 spaces per level by default).
     Each line is "callee_name() <signature at file:line>" optionally
@@ -291,19 +299,34 @@ def _parse_cflow_output(output: str, db: sqlite3.Connection) -> int:
 
     # Build a (name, file_basename) -> function_id index for resolution.
     # cflow gives us file:line annotations so we can be precise.
-    name_index: dict[tuple[str, str], list[int]] = {}
-    for fid, name, path in cursor.execute(
+    name_index: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
+    for fid, name, path, start, end in cursor.execute(
         """
-        SELECT f.id, f.name, fi.path
+        SELECT f.id, f.name, fi.path, f.start_line, f.end_line
         FROM functions f JOIN files fi ON f.file_id = fi.id
         WHERE fi.language IN ('c', 'cpp')
         """
     ).fetchall():
         basename = os.path.basename(path)
-        name_index.setdefault((name, basename), []).append(fid)
+        entry = (fid, start or 0, end or 0)
+        name_index.setdefault((name, basename), []).append(entry)
         # Also index by (name, '') for fallback when cflow can't
-        # determine the file (e.g. for library calls)
-        name_index.setdefault((name, ''), []).append(fid)
+        # determine the file (a function defined in another batch)
+        name_index.setdefault((name, ''), []).append(entry)
+
+    def resolve(name: str, basename: str, line: int) -> Optional[int]:
+        if basename:
+            candidates = name_index.get((name, basename), [])
+            for fid, start, end in candidates:
+                if start <= line <= end:
+                    return fid
+            if candidates:
+                return candidates[0][0]
+        # By name alone only when the name is unambiguous: these edges
+        # get confidence 1.0, and picking one of several static
+        # functions called `init` would invent a call chain.
+        candidates = name_index.get((name, ''), [])
+        return candidates[0][0] if len(candidates) == 1 else None
 
     # Regex extracts: leading whitespace, the bare function name, and
     # (optionally) the "at file.c:LINE" location annotation.
@@ -315,7 +338,8 @@ def _parse_cflow_output(output: str, db: sqlite3.Connection) -> int:
         r'^(?P<indent>\s*)'
         r'(?P<name>[A-Za-z_][A-Za-z0-9_]*)'
         r'\(\)'
-        r'(?:\s*<[^>]*?\s+at\s+(?P<file>[^\s:]+):(?P<line>\d+)>)?'
+        r'(?:\s*<.*?\s+at\s+(?P<file>[^:<>]+):(?P<line>\d+)>)?'
+        r'(?:\s*\((?:R|recursive: see \d+)\))?'
         r':?\s*$'
     )
 
@@ -341,13 +365,7 @@ def _parse_cflow_output(output: str, db: sqlite3.Connection) -> int:
 
         # Resolve this name to a function_id. Try with file basename
         # first (most precise), fall back to name-only.
-        candidates = (
-            name_index.get((name, cflow_basename), [])
-            if cflow_basename
-            else []
-        ) or name_index.get((name, ''), [])
-
-        callee_id = candidates[0] if candidates else None
+        callee_id = resolve(name, cflow_basename, int(m.group('line') or 0))
 
         # If we have a caller on the stack and a resolved callee,
         # record the edge.

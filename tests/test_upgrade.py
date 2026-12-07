@@ -1079,6 +1079,60 @@ class TestStoreFindings(unittest.TestCase):
         self.assertEqual(_coerce_confidence(None), 50)
 
 
+class TestCflow(unittest.TestCase):
+
+    def setUp(self):
+        self.db = make_db()
+
+    def fn(self, fid, file_id, name, start, end):
+        self.db.execute(
+            "INSERT INTO functions (id, file_id, name, body, start_line, end_line, "
+            "token_count) VALUES (?, ?, ?, '', ?, ?, 10)", (fid, file_id, name, start, end))
+
+    @unittest.skipUnless(shutil.which("cflow"), "cflow not installed")
+    def test_real_cflow_output_gives_edges(self):
+        # run_cflow asked for --format=posix and parsed GNU format, so it
+        # never produced a single edge.
+        import tempfile
+        from scanner.config import SastConfig
+        from scanner.sast import run_cflow
+        repo = tempfile.mkdtemp()
+        with open(os.path.join(repo, "a.c"), "w") as f:
+            f.write("int helper(int x) { return x + 1; }\n"
+                    "static int walk(int n) { return n ? walk(n - 1) : 0; }\n"
+                    "int main(int c, char **v) { return helper(c) + walk(2); }\n")
+        self.db.execute("INSERT INTO files (id, path, language, content_hash) "
+                        "VALUES (1, 'a.c', 'c', 'h')")
+        self.fn(1, 1, "helper", 1, 1)
+        self.fn(2, 1, "walk", 2, 2)
+        self.fn(3, 1, "main", 3, 3)
+        self.assertEqual(run_cflow(repo, self.db, SastConfig()), 2)
+        edges = {tuple(r) for r in self.db.execute(
+            "SELECT caller_id, callee_id FROM call_edges WHERE source = 'cflow'")}
+        self.assertEqual(edges, {(3, 1), (3, 2)})
+
+    def test_ambiguous_names_are_not_guessed_and_recursion_markers_parse(self):
+        from scanner.sast import _parse_cflow_output
+        for fid, path in ((1, "a.c"), (2, "b.c"), (3, "c.c")):
+            self.db.execute("INSERT INTO files (id, path, language, content_hash) "
+                            "VALUES (?, ?, 'c', 'h')", (fid, path))
+        self.fn(1, 1, "main", 1, 9)
+        self.fn(2, 2, "init", 1, 5)        # two static init()s
+        self.fn(3, 3, "init", 1, 5)
+        self.fn(4, 3, "walk", 10, 20)
+        self.fn(5, 1, "parse", 20, 30)     # two parse()s in one file name,
+        self.fn(6, 2, "parse", 40, 50)     # told apart by line
+        sample = ("main() <int main (void) at /r/a.c:1>:\n"
+                  "    init()\n"
+                  "    walk() <int walk (int n) at /r/c.c:12> (R):\n"
+                  "        walk() <int walk (int n) at /r/c.c:12> (recursive: see 3)\n"
+                  "        parse() <int parse (void) at /r/b.c:41>\n")
+        _parse_cflow_output(sample, self.db)
+        edges = {tuple(r) for r in self.db.execute(
+            "SELECT caller_id, callee_id FROM call_edges")}
+        self.assertEqual(edges, {(1, 4), (4, 6)})
+
+
 class TestPromptText(unittest.TestCase):
     """What the model reads must say what the code means."""
 
