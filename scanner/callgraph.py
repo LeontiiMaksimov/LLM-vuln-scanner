@@ -271,6 +271,140 @@ AUTH_CRYPTO_PATTERNS = [
 ]
 
 
+# Functions that turn bytes into structure are where memory-safety
+# bugs concentrate, and they are also the ones a fuzzer can drive.
+PARSER_NAME_PATTERN = re.compile(
+    r'(pars|decod|deserial|unpack|unmarshal|inflate|decompress|extract|'
+    r'read_|_read|recv|handle|process|dissect|scan|lex|token|load|import|'
+    r'from_(bytes|buf|wire|string))',
+    re.IGNORECASE,
+)
+# A (pointer, length) pair in the parameter list.
+BUFFER_PARAMS_PATTERN = re.compile(
+    r'(char|uint8_t|u_char|uchar|void|byte|u8|BYTE)\s*(const\s*)?\*[^,)]*,'
+    r'[^,)]*\b(size_t|int|unsigned|uint\d+_t|u_int|long|ssize_t|len|DWORD)\b',
+    re.IGNORECASE,
+)
+
+# Lens gating: a lens runs on a function only if the function shows a
+# sign of that bug class (or the lens is configured as a core lens).
+# `languages` limits a lens to languages where the class exists at all.
+# `patterns: None` means "always relevant in those languages".
+LENS_RELEVANCE: dict[str, dict] = {
+    'memory_safety': {'languages': ('c', 'cpp'), 'patterns': None},
+    'cpp_safety': {'languages': ('cpp',), 'patterns': None},
+    'integer_safety': {
+        'languages': ('c', 'cpp', 'go', 'rust', 'java'),
+        'patterns': [
+            r'\b(len|length|size|count|num|n|off|offset|idx|index|cap)\w*\s*'
+            r'([-+*/%]|<<|>>)', r'[-+*]\s*(sizeof|len|size)\b',
+            r'\b(malloc|calloc|realloc|alloca|new)\b', r'\(\s*(int|short|char|'
+            r'uint\d+_t|int\d+_t|size_t|unsigned)\s*\)',
+            r'\bntoh[sl]\b', r'\b(memcpy|memmove|memset)\b',
+        ],
+    },
+    'crypto': {'patterns': [
+        r'crypt', r'cipher', r'\b(aes|des|rsa|dsa|ecdsa|ecdh|dh|hmac|sha\d*|'
+        r'md5|chacha|poly1305|ed25519|x25519|elgamal)', r'\b(iv|nonce|salt)\b',
+        r'\bEVP_', r'\bBN_', r'sign(ature)?', r'verif', r'\brand', r'key',
+        r'digest', r'hash',
+    ]},
+    'side_channel': {'patterns': [
+        r'crypt', r'\b(memcmp|strcmp|strncmp|bcmp)\b', r'hmac', r'\bmac\b',
+        r'signature', r'\b(secret|password|passwd|token)', r'private',
+        r'padding', r'\bkey',
+    ]},
+    'auth_logic': {'patterns': [
+        r'auth', r'login', r'passw', r'token', r'session', r'priv', r'perm',
+        r'access', r'\b(uid|gid|euid|cred|role|admin|root|owner)', r'allow',
+        r'deny', r'verif', r'check', r'valid', r'acl\b', r'cookie',
+    ]},
+    'input_validation': {'patterns': None},
+    'concurrency': {'patterns': CONCURRENCY_PATTERNS + [
+        r'\bsignal\b', r'sigaction', r'\batomic', r'\bstatic\b',
+        r'\bglobal', r'\bfork\b',
+    ]},
+    'network_protocol': {'patterns': NETWORK_PATTERNS + [
+        r'pars', r'packet', r'\bpkt', r'\bmsg', r'messag', r'header',
+        r'payload', r'frame', r'proto', r'\bbuf', r'decod', r'\blen',
+        r'ntoh', r'hton',
+    ]},
+    'resource_management': {'patterns': [
+        r'\b(malloc|calloc|realloc|free|strdup|alloca)\b', r'\bnew\b',
+        r'\bdelete\b', r'\b(open|close|fopen|fclose|socket|accept|dup2?|'
+        r'pipe|mmap|munmap)\b', r'lock', r'_ptr\b', r'release', r'acquire',
+        r'retain', r'\bref', r'goto\s+\w+',
+    ]},
+    'error_handling': {'patterns': [
+        r'\breturn\s+-', r'\berrno\b', r'\bgoto\b', r'\berr(or)?\b',
+        r'\bfail', r'\b(throw|catch|except|raise|panic|unwrap)\b',
+        r'==\s*NULL', r'!=\s*NULL', r'<\s*0', r'==\s*-1',
+    ]},
+    'kernel_privilege': {'languages': ('c',), 'patterns': [
+        r'\bcopy(in|out)(str)?\b', r'copy_(from|to)_user', r'\bioctl',
+        r'\bsuser\b', r'\bpriv_', r'\bcred\b', r'\bcapable\b',
+        r'\bsys_\w+', r'\buio\b', r'\bp_ucred', r'\bpledge\b',
+        r'\bunveil\b', r'\bmbuf\b', r'\bsysctl',
+    ]},
+    'supply_chain': {'patterns': [
+        r'(passw|secret|token|api_?key)\w*\s*=\s*["\']', r'https?://',
+        r'\b(system|popen|exec\w*|dlopen|LoadLibrary)\b', r'\bgetenv\b',
+        r'\b(download|update|install|plugin|verify_?sig)',
+        r'-----BEGIN', r'\bchmod\b', r'/tmp/',
+    ]},
+}
+
+
+def select_lenses(
+    body: str,
+    language: str,
+    configured: list[str],
+    core: list[str],
+    gating: bool = True,
+) -> list[str]:
+    """
+    Which of the configured lenses are worth running on this function.
+
+    Core lenses come first and always run (when the language has that
+    bug class at all); the others run only if the body matches one of
+    the lens's relevance patterns. With gating off, every configured
+    lens applicable to the language runs.
+    """
+    selected: list[str] = []
+    for lens in sorted(configured, key=lambda name: name not in core):
+        relevance = LENS_RELEVANCE.get(lens)
+        if relevance is None:
+            selected.append(lens)       # unknown to gating: never drop it
+            continue
+        languages = relevance.get('languages')
+        if languages and language not in languages:
+            continue
+        patterns = relevance.get('patterns')
+        if not gating or lens in core or patterns is None \
+                or _matches_any(body, patterns):
+            selected.append(lens)
+    return selected
+
+
+def effective_max_group_tokens(
+    configured: int,
+    context_window: int,
+    max_output_tokens: int,
+    scale: bool = True,
+) -> int:
+    """
+    Pass 5 group budget. The configured value was sized for a 16K
+    window; with a large-context model, longer call chains can be
+    analysed whole, so the budget grows to half of what the window
+    leaves (capped: beyond ~60K tokens of code a single prompt loses
+    focus).
+    """
+    if not scale or context_window <= 0:
+        return configured
+    room = (context_window - max_output_tokens - 3000) // 2
+    return max(configured, min(60000, room))
+
+
 def _matches_any(text: str, patterns: list[str]) -> bool:
     """True if any of the patterns matches the text (case-insensitive)."""
     for p in patterns:
@@ -372,6 +506,15 @@ def build_call_graph(db: sqlite3.Connection) -> nx.DiGraph:
     )
     db.commit()
 
+    # Edges resolved by cflow (stored by sast.run_cflow) come from the
+    # real preprocessor, so they join the graph at full confidence and
+    # upgrade a tree-sitter guess for the same pair.
+    for caller_id, callee_id in cursor.execute(
+        "SELECT caller_id, callee_id FROM call_edges WHERE source = 'cflow'"
+    ).fetchall():
+        if caller_id in G and callee_id in G:
+            G.add_edge(caller_id, callee_id, confidence=1.0)
+
     return G
 
 
@@ -417,6 +560,22 @@ def compute_risk_scores(
     """
     cursor = db.cursor()
     scores: dict[int, float] = {}
+    boosts: dict[int, float] = {}
+    sources: set[int] = set()
+
+    # Per-function facts for the ordering boosts, fetched once.
+    meta = {
+        row[0]: row[1:]
+        for row in cursor.execute(
+            """
+            SELECT f.id, f.name, f.params, fi.last_modified
+            FROM functions f JOIN files fi ON f.file_id = fi.id
+            """
+        ).fetchall()
+    }
+    recent_cutoff = _recent_cutoff(
+        [m[2] for m in meta.values()], config.recent_days
+    )
 
     for func_id in G.nodes():
         node_data = G.nodes[func_id]
@@ -434,6 +593,20 @@ def compute_risk_scores(
         # Factor: handles untrusted input
         if _matches_any(body, INPUT_PATTERNS.get(lang, [])):
             score += config.handles_user_input
+            sources.add(func_id)
+
+        # Ordering boosts (do not change the 0-100 risk score).
+        name, params, last_modified = meta.get(func_id, ('', '', ''))
+        boost = 0.0
+        if PARSER_NAME_PATTERN.search(name or ''):
+            boost += config.parser_like * (
+                1.0 if BUFFER_PARAMS_PATTERN.search(params or '') else 0.5
+            )
+        elif BUFFER_PARAMS_PATTERN.search(params or ''):
+            boost += config.parser_like * 0.5
+        if recent_cutoff and last_modified and last_modified >= recent_cutoff:
+            boost += config.recently_changed
+        boosts[func_id] = boost
 
         # Factor: contains dangerous APIs
         if _matches_any(body, DANGEROUS_APIS.get(lang, [])):
@@ -481,16 +654,58 @@ def compute_risk_scores(
         if _matches_any(body, CONCURRENCY_PATTERNS):
             score += 10
 
+        boosts[func_id] += score          # uncapped indicator sum
         scores[func_id] = min(score, 100)
+
+    # Reachability from untrusted input: a function a few calls
+    # downstream of where input enters is attack surface even if it
+    # never calls recv() itself. Nearer is worth more.
+    for func_id, distance in _distance_from(G, sources, max_depth=3).items():
+        if func_id in boosts and distance > 0:
+            boosts[func_id] += config.reachable_from_input / distance
 
     # Bulk update DB
     cursor.executemany(
-        'UPDATE functions SET risk_score = ? WHERE id = ?',
-        [(score, fid) for fid, score in scores.items()]
+        'UPDATE functions SET risk_score = ?, priority = ? WHERE id = ?',
+        [(score, boosts.get(fid, score), fid) for fid, score in scores.items()]
     )
     db.commit()
 
     return scores
+
+
+def _distance_from(G: nx.DiGraph, sources: set[int], max_depth: int) -> dict[int, int]:
+    """Multi-source BFS along call edges: node -> calls from nearest source."""
+    distance = {s: 0 for s in sources if s in G}
+    frontier = set(distance)
+    for depth in range(1, max_depth + 1):
+        next_frontier: set[int] = set()
+        for node in frontier:
+            for callee in G.successors(node):
+                if callee not in distance:
+                    distance[callee] = depth
+                    next_frontier.add(callee)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return distance
+
+
+def _recent_cutoff(dates: list[Optional[str]], recent_days: int) -> Optional[str]:
+    """
+    ISO date `recent_days` before the newest file change in the
+    repository (not before today: a snapshot cloned years after its last
+    commit still has a "recently changed" part). None without git dates.
+    """
+    from datetime import datetime, timedelta
+    newest = max((d for d in dates if d), default=None)
+    if not newest or recent_days <= 0:
+        return None
+    try:
+        newest_dt = datetime.fromisoformat(newest)
+    except ValueError:
+        return None
+    return (newest_dt - timedelta(days=recent_days)).isoformat()
 
 
 # ─── Function grouping ───────────────────────────────────────
@@ -518,12 +733,25 @@ def form_function_groups(
     cursor = db.cursor()
     stats = {'taint_path': 0, 'mutual_recursion': 0}
 
+    # Groups are formed once per database. Re-forming them on a resumed
+    # scan would duplicate every group (and its findings).
+    existing = cursor.execute(
+        "SELECT group_type, COUNT(*) FROM function_groups GROUP BY group_type"
+    ).fetchall()
+    if existing:
+        stats.update({row[0]: row[1] for row in existing})
+        stats['reused_existing'] = True
+        return stats
+
     # Cache token counts to avoid repeated DB queries
     token_counts: dict[int, int] = {}
+    priorities: dict[int, float] = {}
     for row in cursor.execute(
-        'SELECT id, token_count FROM functions'
+        'SELECT id, token_count, priority FROM functions'
     ).fetchall():
         token_counts[row[0]] = row[1]
+        priorities[row[0]] = row[2] or 0.0
+    seen_groups: set[tuple] = set()
 
     # Identify input sources and dangerous sinks (already partially done
     # in risk scoring, but we need the actual sets for path-finding)
@@ -585,18 +813,22 @@ def form_function_groups(
             total_tokens = sum(token_counts.get(fid, 0) for fid in path)
             if total_tokens > max_group_tokens:
                 continue
+            if tuple(path) in seen_groups:
+                continue
+            seen_groups.add(tuple(path))
 
             cursor.execute(
                 """
                 INSERT INTO function_groups
                     (group_type, function_ids, total_tokens, metadata,
-                     scan_status)
-                VALUES ('taint_path', ?, ?, ?, 'pending')
+                     risk_score, scan_status)
+                VALUES ('taint_path', ?, ?, ?, ?, 'pending')
                 """,
                 (
                     json.dumps(path),
                     total_tokens,
                     json.dumps({'source_id': source, 'sink_id': sink}),
+                    max(priorities.get(fid, 0.0) for fid in path),
                 )
             )
             grouped_funcs.update(path)
@@ -616,10 +848,12 @@ def form_function_groups(
         cursor.execute(
             """
             INSERT INTO function_groups
-                (group_type, function_ids, total_tokens, scan_status)
-            VALUES ('mutual_recursion', ?, ?, 'pending')
+                (group_type, function_ids, total_tokens, risk_score,
+                 scan_status)
+            VALUES ('mutual_recursion', ?, ?, ?, 'pending')
             """,
-            (json.dumps(scc_list), total_tokens)
+            (json.dumps(scc_list), total_tokens,
+             max(priorities.get(fid, 0.0) for fid in scc_list))
         )
         grouped_funcs.update(scc_list)
         stats['mutual_recursion'] += 1
