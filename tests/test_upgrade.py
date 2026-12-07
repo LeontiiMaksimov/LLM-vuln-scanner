@@ -769,6 +769,19 @@ class TestPrioritisation(unittest.TestCase):
         name = function_id(self.db, "vp_parse_name")
         self.assertTrue(self.G.has_edge(message, name))
 
+    def test_calls_reach_cpp_methods_defined_outside_their_class(self):
+        repo = tempfile.mkdtemp(prefix="vulnscan-cpp-")
+        self.addCleanup(shutil.rmtree, repo, True)
+        with open(os.path.join(repo, "session.cpp"), "w") as f:
+            f.write("class Session { public: int HandleData(const char *b, int n);"
+                    " void Receive(); };\n"
+                    "int Session::HandleData(const char *b, int n) { return b[n]; }\n"
+                    "void Session::Receive() { char buf[8]; HandleData(buf, 9); }\n")
+        db = make_db()
+        G = load_fixture_db(db, repo)
+        self.assertTrue(G.has_edge(function_id(db, "Session::Receive"),
+                                   function_id(db, "Session::HandleData")))
+
     def test_lens_gating(self):
         from scanner.callgraph import select_lenses
         configured = ["memory_safety", "crypto", "auth_logic", "input_validation",

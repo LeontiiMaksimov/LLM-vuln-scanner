@@ -313,7 +313,9 @@ class ContextBuilder:
             note = ""
             if tokens > remaining:
                 if direction == "callers":
-                    body = _window_around(body, func_name, remaining)
+                    # Calls name a C++ method without its "Class::".
+                    body = _window_around(
+                        body, func_name.rsplit('::', 1)[-1], remaining)
                     note = "region around the call site"
                 else:
                     body = _truncate(body, remaining)

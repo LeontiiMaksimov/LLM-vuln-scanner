@@ -479,6 +479,13 @@ def build_call_graph(db: sqlite3.Connection) -> nx.DiGraph:
 
         # Index by bare name and (if applicable) qualified name
         name_index[(name, lang)].append((func_id, file_id, directory))
+        if '::' in name:
+            # A C++ method defined outside its class is extracted as
+            # "Class::Method", but call sites are recorded by bare name
+            # (extractor.extract_call_sites): without this alias no call
+            # to such a method resolved.
+            name_index[(name.rsplit('::', 1)[-1], lang)].append(
+                (func_id, file_id, directory))
         if class_name:
             name_index[(f"{class_name}::{name}", lang)].append(
                 (func_id, file_id, directory)
