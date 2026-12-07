@@ -1,12 +1,15 @@
 # =============================================================
 # Scanner config tuned for i2pd (C++ I2P router implementation).
 #
-# Copy to config.yaml inside the scanner tree and edit target.repo_root
-# to point at your local i2pd clone. Everything else is pre-tuned.
+# Use it directly:
+#   ./scripts/run-scan.sh /path/to/i2pd --config config.i2pd.yaml \
+#       --workdir ./scan-i2pd --check
+# (the target argument replaces target.repo_root below).
 #
 # The llm section below is the original Ollama setup and still works as
-# is. To use a Strata-launched (or any OpenAI-compatible) model instead,
-# replace it with the llm section from config.example.yaml.
+# is. For a Strata-launched model add `--backend strata` (and
+# `--base-url` if it is not on port 8080), or replace the section with
+# the llm section from config.example.yaml.
 #
 # NOT VALIDATED: the scanner's fuzzing lane has never been run against
 # i2pd. The `fuzzing` section at the end is a starting point, not a
@@ -25,7 +28,7 @@
 
 # ─── Target ──────────────────────────────────────────────────
 target:
-  repo_root: /path/to/your/i2pd        # <-- EDIT THIS
+  repo_root: /path/to/your/i2pd        # or pass the path on the command line
   project_name: "i2pd"
   languages:
     - c

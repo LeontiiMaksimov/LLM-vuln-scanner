@@ -446,17 +446,6 @@ if command -v nvidia-smi >/dev/null; then
     systemctl enable nvidia-persistenced 2>/dev/null || true
 fi
 
-# ─── Update config to use venv paths for SAST tools ─────────
-# Semgrep and bandit are in the venv, not in /usr/bin. Update
-# config.example.yaml to reflect this.
-log "Updating config paths for venv-installed tools..."
-EXAMPLE_CFG="$PROJECT_ROOT/config.example.yaml"
-if [[ -f "$EXAMPLE_CFG" ]]; then
-    # Only update if the file still has the old /usr/bin paths
-    sed -i "s|binary: /usr/bin/semgrep|binary: $VENV_PATH/bin/semgrep|g" "$EXAMPLE_CFG"
-    sed -i "s|binary: /usr/local/bin/bandit|binary: $VENV_PATH/bin/bandit|g" "$EXAMPLE_CFG"
-fi
-
 # ─── Install systemd units ──────────────────────────────────
 # Only install the scanner systemd unit for system-wide installs. For
 # in-place installs, the user runs the scanner directly via run-scan.sh.
@@ -516,7 +505,7 @@ else
     echo "                            (llm.context_window and llm.max_concurrent_requests"
     echo "                            should match --context and --parallel)"
 fi
-echo "  4. Edit config.yaml to point at your target codebase"
+echo "  4. Edit config.yaml: target.repo_root (for the systemd unit) and the llm section"
 echo "  5. Preflight:             $PROJECT_ROOT/scripts/run-scan.sh /path/to/code --check"
 if [[ "$HAVE_SYSTEMD_UNIT" == "1" ]]; then
     echo "  6. Run a scan:            systemctl start vuln-scanner"
@@ -525,8 +514,8 @@ else
     echo "  6. Run a scan:            $PROJECT_ROOT/scripts/run-scan.sh /path/to/code"
 fi
 echo ""
-echo "Dry run (no model, validates the pipeline up to the call graph):"
-echo "  $VENV_PATH/bin/python -m scanner.main --config $PROJECT_ROOT/config.yaml --dry-run"
+echo "Dry run (no model; shows what a scan would cover, in minutes):"
+echo "  $PROJECT_ROOT/scripts/run-scan.sh /path/to/code --dry-run"
 echo ""
 echo "Monitor:"
 if [[ "$LLM_BACKEND" == "ollama" ]]; then

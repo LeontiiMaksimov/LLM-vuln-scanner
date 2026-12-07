@@ -37,8 +37,13 @@ Environment="PYTHONPATH=@PROJECT_ROOT@"
 ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do @PROJECT_ROOT@/venv/bin/python -m scanner.main --config @PROJECT_ROOT@/config.yaml --check >/dev/null 2>&1 && exit 0; sleep 10; done; @PROJECT_ROOT@/venv/bin/python -m scanner.main --config @PROJECT_ROOT@/config.yaml --check; exit 1'
 TimeoutStartSec=600
 
+# Progress, findings by tier and the report path for monitoring:
+#   cat /run/vuln-scanner/status.json      (progress lines: journalctl -u vuln-scanner -f)
+RuntimeDirectory=vuln-scanner
+RuntimeDirectoryPreserve=yes
 ExecStart=@PROJECT_ROOT@/venv/bin/python -m scanner.main \
-    --config @PROJECT_ROOT@/config.yaml
+    --config @PROJECT_ROOT@/config.yaml \
+    --status-file /run/vuln-scanner/status.json
 
 # Graceful shutdown: on SIGTERM the scanner stops its fuzzers, writes an
 # interim report and exits; progress is in the database.

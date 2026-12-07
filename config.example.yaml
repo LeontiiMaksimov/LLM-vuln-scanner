@@ -1,29 +1,48 @@
 # Example configuration for the vulnerability scanner.
-# Copy this to config.yaml and customise it for your environment.
 #
-# Only `target.repo_root` is required; every other key has a default.
-# Unknown keys are reported as warnings at startup, so typos do not go
-# unnoticed. Config files written for the earlier Ollama-only version
-# load unchanged.
+#   cp config.example.yaml config.yaml
+#   ./scripts/run-scan.sh /path/to/code --workdir ./scan-out --check
 #
-# Check a config before a long run:
-#     python -m scanner.main --config config.yaml --check
+# Most people only need to look at the first two sections:
+#   target   what to scan (or pass --target / the run-scan.sh argument)
+#   llm      backend, base_url, context_window, max_concurrent_requests -
+#            these must match how you started the model server
+# Everything else has a working default. Nothing is required here: with
+# no config file at all the scanner runs on built-in defaults (Strata on
+# http://127.0.0.1:8080/v1), see `python -m scanner.main --help`.
+#
+# Units are given in the key name (_seconds, _mb, _tokens, _hours) or
+# in the comment. Unknown keys are reported at startup with the closest
+# real key, so typos do not go unnoticed. Config files written for the
+# earlier Ollama-only version load unchanged.
 
 # ─── Target codebase ──────────────────────────────────────────
 target:
+  # The source tree. --target PATH (or run-scan.sh's first argument)
+  # overrides it, and then it need not exist.
   repo_root: /home/user/code/openbsd-src
-  project_name: "OpenBSD"
+  # Names the report files (<project>_latest.html). Default: the name of
+  # the repo_root directory.
+  # project_name: "OpenBSD"
+  # Which files are read. .h files are treated as C or C++ by content.
   languages:
     - c
     - cpp
 
+# ─── Where output goes ────────────────────────────────────────
+# Simplest: one directory for everything (database, snapshots, reports,
+# log, fuzzing scratch, model transcripts). Same as --workdir DIR, which
+# overrides it. When set, the individual paths below are ignored.
+# workdir: ./scan-out
+#
+# The individual paths below suit the dedicated scan box that
+# scripts/setup-debian.sh prepares (/dev/shm, /mnt/nvme, /var/log).
+# Anywhere else use `workdir` / `--workdir`, or --check will tell you
+# which of these directories cannot be created.
+
 # ─── Database ─────────────────────────────────────────────────
-# The paths below suit the dedicated scan box that
-# scripts/setup-debian.sh prepares. Anywhere else, pass
-# `--workdir DIR` and the database, snapshots, reports, logs and fuzzing
-# scratch space all go under DIR instead.
 database:
-  path: /dev/shm/vuln_scanner.db
+  path: /dev/shm/vuln_scanner.db          # tmpfs: fast; snapshots below survive a reboot
   snapshot_interval_seconds: 300
   snapshot_dir: /mnt/nvme/scanner/snapshots
 
@@ -38,9 +57,12 @@ llm:
   backend: strata
 
   # OpenAI-compatible endpoint, with or without the trailing /v1.
-  # Blank = the backend's default. Start the server first, e.g.:
+  # Blank = the backend's default (strata: http://127.0.0.1:8080/v1,
+  # openai: http://127.0.0.1:8000/v1). The port must be the one the
+  # server was started with, e.g.:
   #   strata launch --family qwen --model iq3_s --context 128k \
   #       --parallel 4 --port 8080 --yes --no-tui
+  # --base-url on the command line overrides this.
   base_url: "http://127.0.0.1:8080/v1"
 
   # Model name. Blank = use the first model the server lists on
@@ -54,7 +76,8 @@ llm:
   # back to a conservative 32768 if it does not say.
   context_window: 131072
 
-  # Should match the server's parallel slot count (`--parallel`).
+  # Requests sent at once. Should match the server's parallel slot
+  # count (`--parallel`). Default 3.
   max_concurrent_requests: 4
 
   # Name of an environment variable holding an API key. Optional for a
@@ -98,6 +121,7 @@ llm:
       num_predict: 8192
       top_p: 0.9
 
+  # Pauses between retries of a failed call; one retry per entry.
   retry_backoff_seconds: [2, 5, 15]
 
   # Per-request timeout (seconds). Large prompts on a local model are
@@ -242,14 +266,14 @@ fuzzing:
   max_seconds_per_target: 14400
   plateau_seconds: 300
 
-  input_timeout_seconds: 10
-  max_input_len: 0              # 0 = libFuzzer's default
+  input_timeout_seconds: 10     # one input running longer is a hang
+  max_input_len: 0              # bytes; 0 = libFuzzer's default
 
   # A crash must reproduce this many times in a row to be reported.
   repro_runs: 3
-  minimize_seconds: 30
+  minimize_seconds: 30          # time spent shrinking each crashing input
   report_timeouts_and_ooms: false
-  detect_leaks: false
+  detect_leaks: false           # LeakSanitizer findings (noisy in most projects)
 
   build:
     # auto:   compile each harness with the source files it needs
@@ -307,6 +331,8 @@ fuzzing:
     max_processes: 1024
 
 # ─── Risk scoring weights ─────────────────────────────────────
+# Points added to a function's priority for each trait; higher-priority
+# functions are analysed (and fuzzed) first. --dry-run shows the result.
 risk_scoring:
   handles_user_input: 25
   dangerous_apis: 20
@@ -335,7 +361,7 @@ sast:
       - "p/owasp-top-ten"
       - "p/command-injection"
     timeout_seconds: 3600
-    max_target_bytes: 5000000
+    max_target_bytes: 5000000     # files larger than this (bytes) are skipped
 
   cflow:
     enabled: true
@@ -361,8 +387,9 @@ filtering:
     - target
     - regress
     - __pycache__
-  skip_test_files: true
-  skip_generated_files: true
+  skip_test_files: true          # tests/, *_test.c, ... are not analysed
+  skip_generated_files: true     # files marked "generated" / "DO NOT EDIT"
+  # Functions shorter than this (estimated tokens) are not analysed.
   min_function_tokens: 20
 
 # ─── Output ───────────────────────────────────────────────────
@@ -384,9 +411,13 @@ limits:
 
 # ─── Logging ──────────────────────────────────────────────────
 logging:
-  level: INFO
+  level: INFO                     # DEBUG for every model call and build step
   log_file: /var/log/vuln-scanner/scanner.log
+  # Log one line per finding as it is stored (noisy on a large scan).
   log_individual_findings: false
+  # One progress line (step, functions done, findings by tier, fuzzing,
+  # ETA) this often; also written to the status file. 0 = off.
+  progress_interval_seconds: 60
 
 # ─── Debug ────────────────────────────────────────────────────
 debug:
