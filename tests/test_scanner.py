@@ -359,34 +359,34 @@ class TestSystemPrompts(unittest.TestCase):
 # ═══════════════════════════════════════════════════════════════
 
 class TestLLMClientHelpers(unittest.TestCase):
-    """Test static helper methods on OllamaClient."""
+    """Test static helper methods on LLMClient."""
 
     def test_extract_json_fenced(self):
-        from scanner.llm_client import OllamaClient
+        from scanner.llm_client import LLMClient
         raw = '```json\n{"findings": []}\n```'
-        self.assertEqual(OllamaClient._extract_json(raw), {"findings": []})
+        self.assertEqual(LLMClient._extract_json(raw), {"findings": []})
 
     def test_extract_json_plain(self):
-        from scanner.llm_client import OllamaClient
+        from scanner.llm_client import LLMClient
         raw = '```\n{"findings": []}\n```'
-        self.assertEqual(OllamaClient._extract_json(raw), {"findings": []})
+        self.assertEqual(LLMClient._extract_json(raw), {"findings": []})
 
     def test_extract_json_clean(self):
-        from scanner.llm_client import OllamaClient
+        from scanner.llm_client import LLMClient
         raw = '{"findings": []}'
-        self.assertEqual(OllamaClient._extract_json(raw), {"findings": []})
+        self.assertEqual(LLMClient._extract_json(raw), {"findings": []})
 
     def test_extract_json_mixed_text(self):
-        from scanner.llm_client import OllamaClient
+        from scanner.llm_client import LLMClient
         raw = 'Here is my analysis:\n{"findings": [{"cwe_id": "CWE-120"}]}'
-        result = OllamaClient._extract_json(raw)
+        result = LLMClient._extract_json(raw)
         self.assertIsNotNone(result)
         self.assertIn("findings", result)
 
     def test_extract_json_empty(self):
-        from scanner.llm_client import OllamaClient
-        self.assertIsNone(OllamaClient._extract_json(""))
-        self.assertIsNone(OllamaClient._extract_json("no json here"))
+        from scanner.llm_client import LLMClient
+        self.assertIsNone(LLMClient._extract_json(""))
+        self.assertIsNone(LLMClient._extract_json("no json here"))
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -436,9 +436,9 @@ class TestReporter(unittest.TestCase):
         self.assertEqual(_html_escape('<script>alert("xss")</script>'),
                          '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;')
 
-    def test_fetch_reportable_findings_deduplication(self):
+    def testfetch_report_deduplication(self):
         """Duplicate findings (same file+func+cwe+severity) are deduped."""
-        from scanner.reporter import _fetch_reportable_findings
+        from scanner.reporter import fetch_report
         db = _make_db()
 
         # Insert test data
@@ -462,14 +462,14 @@ class TestReporter(unittest.TestCase):
         )
         db.commit()
 
-        findings = _fetch_reportable_findings(db)
+        findings = fetch_report(db)
         # Should be deduped to 1 finding (the one with higher confidence)
         self.assertEqual(len(findings), 1)
         self.assertEqual(dict(findings[0])['adjusted_confidence'], 90)
 
     def test_false_positives_filtered(self):
         """Findings with FALSE_POSITIVE verdict are excluded from reports."""
-        from scanner.reporter import _fetch_reportable_findings
+        from scanner.reporter import fetch_report
         db = _make_db()
         db.execute("INSERT INTO files (id, path, language, loc, content_hash) VALUES (1, 'a.c', 'c', 50, 'h1')")
         db.execute("INSERT INTO functions (id, file_id, name, body, start_line, end_line, token_count) VALUES (1, 1, 'f', '...', 1, 5, 10)")
@@ -480,7 +480,7 @@ class TestReporter(unittest.TestCase):
             VALUES (4, 1, 'CWE-120', 'HIGH', 50, 'Not real', 'FALSE_POSITIVE')"""
         )
         db.commit()
-        findings = _fetch_reportable_findings(db)
+        findings = fetch_report(db)
         self.assertEqual(len(findings), 0)
 
 
@@ -489,11 +489,11 @@ class TestReporter(unittest.TestCase):
 # ═══════════════════════════════════════════════════════════════
 
 class TestAnalyzerHelpers(unittest.TestCase):
-    """Tests for analyzer._store_findings."""
+    """Tests for analyzer.store_findings."""
 
     def test_store_findings_normalizes_confidence(self):
         """Confidence float 0.85 should be stored as int 85."""
-        from scanner.analyzer import _store_findings
+        from scanner.analyzer import store_findings
         db = _make_db()
         db.execute("INSERT INTO files (id, path, language, loc, content_hash) VALUES (1, 'a.c', 'c', 50, 'h1')")
         db.execute("INSERT INTO functions (id, file_id, name, body, start_line, end_line, token_count) VALUES (1, 1, 'f', '...', 1, 5, 10)")
@@ -508,26 +508,26 @@ class TestAnalyzerHelpers(unittest.TestCase):
                 'suggested_fix': 'Use strlcpy',
             }]
         }
-        count = _store_findings(db, 4, 'memory_safety', 1, None, result)
+        count = len(store_findings(db, 4, 'memory_safety', 1, None, result))
         db.commit()
         self.assertEqual(count, 1)
         row = db.execute("SELECT confidence FROM llm_findings WHERE id = 1").fetchone()
         self.assertEqual(row[0], 85)
 
     def test_store_findings_empty(self):
-        from scanner.analyzer import _store_findings
+        from scanner.analyzer import store_findings
         db = _make_db()
-        count = _store_findings(db, 4, None, None, None, {'findings': []})
+        count = len(store_findings(db, 4, None, None, None, {'findings': []}))
         self.assertEqual(count, 0)
 
     def test_store_findings_bad_input(self):
-        from scanner.analyzer import _store_findings
+        from scanner.analyzer import store_findings
         db = _make_db()
         # None result
-        count = _store_findings(db, 4, None, None, None, None)
+        count = len(store_findings(db, 4, None, None, None, None))
         self.assertEqual(count, 0)
         # Missing findings key
-        count = _store_findings(db, 4, None, None, None, {'oops': []})
+        count = len(store_findings(db, 4, None, None, None, {'oops': []}))
         self.assertEqual(count, 0)
 
 

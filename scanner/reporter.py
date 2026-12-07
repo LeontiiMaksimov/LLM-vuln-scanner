@@ -56,7 +56,7 @@ from scanner import __version__
 from scanner.config import Config
 from scanner.evidence import (
     REPORTABLE_VERDICTS, SEVERITY_RANK, TIER_CRASH, TIER_EXECUTED, TIER_JUDGE,
-    TIER_LABELS, TIER_RANK, TIER_UNVERIFIED, TIERS, cluster_key,
+    TIER_LABELS, TIER_RANK, TIER_UNVERIFIED, TIERS, cluster_key, hexdump,
     parse_line_range,
 )
 
@@ -103,18 +103,6 @@ def _strength(f: dict) -> tuple:
         _confidence(f),
         -int(f.get('id') or 0),
     )
-
-
-def _hexdump(data: bytes, limit: int = 256) -> str:
-    lines = []
-    for offset in range(0, min(len(data), limit), 16):
-        chunk = data[offset:offset + 16]
-        hexpart = ' '.join(f'{b:02x}' for b in chunk)
-        text = ''.join(chr(b) if 32 <= b < 127 else '.' for b in chunk)
-        lines.append(f"{offset:08x}  {hexpart:<47}  |{text}|")
-    if len(data) > limit:
-        lines.append(f"... ({len(data)} bytes total)")
-    return "\n".join(lines) or "(empty input)"
 
 
 def _load_crashes(db: sqlite3.Connection) -> dict[int, dict]:
@@ -253,11 +241,6 @@ def fetch_report(db: sqlite3.Connection) -> list[dict]:
     return entries
 
 
-def _fetch_reportable_findings(db: sqlite3.Connection) -> list[dict]:
-    """Kept for callers of the v1 name; see fetch_report."""
-    return fetch_report(db)
-
-
 def _discarded_crashes(db: sqlite3.Connection) -> list[dict]:
     """Crashes the fuzzing lane saw and decided not to report, with why."""
     return [
@@ -370,7 +353,7 @@ def export_crash_artifacts(entries: list[dict], artifacts_dir: str,
         input_path = artifacts.get('input') or crash.get('reproducer_path')
         try:
             with open(input_path, 'rb') as f:
-                crash['input_hexdump'] = _hexdump(f.read(4096))
+                crash['input_hexdump'] = hexdump(f.read(4096))
         except (OSError, TypeError):
             crash['input_hexdump'] = None
 
@@ -964,35 +947,6 @@ def _write_atomic(path: str, text: str) -> None:
     with open(tmp, 'w') as out:
         out.write(text)
     os.replace(tmp, path)
-
-
-def generate_sarif(db: sqlite3.Connection, output_path: str,
-                   project_name: str, repo_root: str) -> int:
-    """Generate SARIF 2.1.0 output. Returns count of results written."""
-    entries = fetch_report(db)
-    _write_atomic(output_path, json.dumps(
-        build_sarif(entries, project_name, repo_root), indent=2))
-    return len(entries)
-
-
-def generate_json(db: sqlite3.Connection, output_path: str,
-                  project_name: str) -> int:
-    """Dump the report as JSON for downstream processing."""
-    entries = fetch_report(db)
-    _write_atomic(output_path, json.dumps(
-        build_json(entries, scan_overview(db), _discarded_crashes(db),
-                   project_name, final=True), indent=2, default=str))
-    return len(entries)
-
-
-def generate_html(db: sqlite3.Connection, output_path: str,
-                  project_name: str) -> int:
-    """Generate the human-readable HTML report."""
-    entries = fetch_report(db)
-    _write_atomic(output_path, build_html(
-        entries, scan_overview(db), _discarded_crashes(db),
-        project_name, final=True))
-    return len(entries)
 
 
 def write_reports(db: sqlite3.Connection, config: Config, final: bool) -> dict:

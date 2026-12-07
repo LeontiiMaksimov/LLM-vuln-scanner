@@ -198,3 +198,17 @@ def parse_line_range(text: Optional[str]) -> Optional[tuple[int, int]]:
     if len(numbers) == 1:
         return numbers[0], numbers[0]
     return min(numbers), max(numbers)
+
+
+def hexdump(data: bytes, limit: int = 256) -> str:
+    """Classic 16-byte-per-line hexdump of the first `limit` bytes of a
+    crashing input (shown in crash-triage prompts and in reports)."""
+    lines = []
+    for offset in range(0, min(len(data), limit), 16):
+        chunk = data[offset:offset + 16]
+        hexpart = ' '.join(f'{b:02x}' for b in chunk)
+        text = ''.join(chr(b) if 32 <= b < 127 else '.' for b in chunk)
+        lines.append(f"{offset:08x}  {hexpart:<47}  |{text}|")
+    if len(data) > limit:
+        lines.append(f"... ({len(data)} bytes total)")
+    return "\n".join(lines) or "(empty input)"

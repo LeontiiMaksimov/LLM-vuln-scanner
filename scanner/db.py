@@ -15,6 +15,7 @@ The connection is configured for maximum throughput on tmpfs:
 """
 
 from __future__ import annotations
+import logging
 import sqlite3
 import os
 import shutil
@@ -23,6 +24,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+
+logger = logging.getLogger(__name__)
 
 # Module-level lock for snapshot operations.
 # SQLite handles its own concurrency for queries, but we serialize
@@ -226,9 +229,8 @@ def snapshot_database(db_path: str, snapshot_dir: str) -> Optional[str]:
 
             return snapshot_path
         except Exception as e:
-            # Snapshot failures should never crash the scanner
-            # Log and continue
-            print(f"[snapshot] WARNING: failed to snapshot DB: {e}")
+            # A failed snapshot must never end the scan.
+            logger.warning("Could not snapshot the database to %s: %s", snapshot_dir, e)
             return None
 
 
@@ -301,27 +303,6 @@ class CheckpointTracker:
         )
         self.db.commit()
         self._since_persist = 0
-
-    @classmethod
-    def get_resume_point(
-        cls,
-        db: sqlite3.Connection,
-        pass_number: int,
-        lens: Optional[str] = None
-    ) -> Optional[int]:
-        """
-        Get the last processed item ID for a given pass + lens.
-        Returns None if no checkpoint exists (start from scratch).
-        """
-        row = db.execute(
-            """
-            SELECT last_processed_id FROM scan_checkpoints
-            WHERE pass_number = ? AND (lens = ? OR (lens IS NULL AND ? IS NULL))
-            ORDER BY timestamp DESC LIMIT 1
-            """,
-            (pass_number, lens, lens)
-        ).fetchone()
-        return row[0] if row else None
 
 
 # NOTE: The SnapshotDaemon lives in main.py (not here) because it's an

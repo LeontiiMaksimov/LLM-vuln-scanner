@@ -1127,11 +1127,6 @@ class LLMClient:
         )
 
 
-# Backward-compatible name: the client was Ollama-only before backends
-# became pluggable.
-OllamaClient = LLMClient
-
-
 # ─── Role routing ────────────────────────────────────────────
 
 class LLMRouter:

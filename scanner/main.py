@@ -207,9 +207,8 @@ class StatusWriter:
     }
     """
 
-    def __init__(self, path: str | None, interval: int = 30):
+    def __init__(self, path: str | None):
         self.path = path
-        self.interval = interval
         self._data: dict = {}
 
     def update(self, **kwargs) -> None:
@@ -519,7 +518,7 @@ def _log_fuzz_state(caps: FuzzCapabilities, wanted: bool, why_not: str) -> None:
         logger.warning("Fuzzing: %s", warning)
 
 
-def _final_summary(stats: dict, config: Config) -> None:
+def _final_summary(stats: dict) -> None:
     by_tier = stats.get('by_tier') or {}
     if not by_tier:
         return
@@ -887,7 +886,7 @@ async def run_scan(
             console.print(
                 f"[yellow]{failed} functions were not fully analysed because "
                 f"model calls failed. Rerun with --resume to retry them.")
-        _final_summary(report_stats, config)
+        _final_summary(report_stats)
         status.update(
             phase='done', elapsed_hours=elapsed / 3600,
             status='complete' if complete else 'partial',

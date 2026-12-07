@@ -224,19 +224,6 @@ def store_findings(
     return stored
 
 
-def _store_findings(
-    db: sqlite3.Connection,
-    pass_number: int,
-    lens: Optional[str],
-    function_id: Optional[int],
-    group_id: Optional[int],
-    result: dict,
-) -> int:
-    """Store findings; returns the count stored. (Kept for callers that
-    only need the number - see store_findings.)"""
-    return len(store_findings(db, pass_number, lens, function_id, group_id, result))
-
-
 # ─── The engine shared by Passes 4 and 5 ─────────────────────
 
 class AnalysisEngine:
@@ -859,28 +846,6 @@ async def run_analysis(
     ckpt.completed = stats['functions_analyzed'] + stats['groups_analyzed']
     ckpt.persist()
     return stats, engine
-
-
-async def run_pass_4(db, llm: LLMRouter, G: nx.DiGraph, config: Config,
-                     lane=None, deadline: Optional[float] = None) -> dict:
-    """Pass 4 alone: individual function analysis, multi-lens."""
-    if not config.passes.individual_analysis.enabled:
-        logger.info("Pass 4: skipped (disabled in config)")
-        return {'analyzed': 0, 'findings': 0}
-    stats, _ = await run_analysis(db, llm, G, config, lane, deadline,
-                                  functions=True, groups=False)
-    return stats
-
-
-async def run_pass_5(db, llm: LLMRouter, G: nx.DiGraph, config: Config,
-                     lane=None, deadline: Optional[float] = None) -> dict:
-    """Pass 5 alone: grouped (cross-function) analysis."""
-    if not config.passes.grouped_analysis.enabled:
-        logger.info("Pass 5: skipped (disabled in config)")
-        return {'analyzed': 0, 'findings': 0}
-    stats, _ = await run_analysis(db, llm, G, config, lane, deadline,
-                                  functions=False, groups=True)
-    return stats
 
 
 # ─── PASS 6: Architecture-level analysis ─────────────────────

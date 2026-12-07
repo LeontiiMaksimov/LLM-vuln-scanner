@@ -10,6 +10,8 @@ Separated from system_prompts.py because:
 from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
+from scanner.evidence import hexdump
+
 if TYPE_CHECKING:   # avoid importing networkx/sqlite machinery for prompts
     from scanner.context import FunctionContext
 
@@ -548,19 +550,6 @@ def build_judge_prompt(
 
 # ─── Fuzzing lane prompts ────────────────────────────────────
 
-def _hexdump(data: bytes, limit: int = 256) -> str:
-    """Classic 16-byte-per-line hexdump of the first `limit` bytes."""
-    lines = []
-    for offset in range(0, min(len(data), limit), 16):
-        chunk = data[offset:offset + 16]
-        hexpart = ' '.join(f'{b:02x}' for b in chunk)
-        text = ''.join(chr(b) if 32 <= b < 127 else '.' for b in chunk)
-        lines.append(f"{offset:08x}  {hexpart:<47}  |{text}|")
-    if len(data) > limit:
-        lines.append(f"... ({len(data)} bytes total)")
-    return "\n".join(lines) or "(empty input)"
-
-
 def _hypothesis_block(hypothesis: dict) -> str:
     parts = [
         f"**Suspected bug:** {hypothesis.get('cwe') or 'N/A'} "
@@ -732,7 +721,7 @@ def build_crash_triage_prompt(
         "## SANITIZER REPORT",
         f"```\n{sanitizer_report[:8000]}\n```",
         f"\n## CRASHING INPUT ({len(reproducer)} bytes)",
-        f"```\n{_hexdump(reproducer)}\n```",
+        f"```\n{hexdump(reproducer)}\n```",
         f"\n## HARNESS ({harness_origin})",
         f"```{language}\n{harness_source[:12000]}\n```",
     ]
