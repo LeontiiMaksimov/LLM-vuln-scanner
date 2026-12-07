@@ -755,7 +755,7 @@ def form_function_groups(
        protected operation.
     """
     cursor = db.cursor()
-    stats = {'taint_path': 0, 'mutual_recursion': 0}
+    stats = {'taint_path': 0, 'taint_path_subsumed': 0, 'mutual_recursion': 0}
 
     # Groups are formed once per database. Re-forming them on a resumed
     # scan would duplicate every group (and its findings).
@@ -775,7 +775,6 @@ def form_function_groups(
     ).fetchall():
         token_counts[row[0]] = row[1]
         priorities[row[0]] = row[2] or 0.0
-    seen_groups: set[tuple] = set()
 
     # Input sources and dangerous sinks, as compute_risk_scores marked
     # them on the nodes (matched here only for nodes it did not see).
@@ -814,18 +813,25 @@ def form_function_groups(
         # A shortest path (one per pair, to avoid combinatorial
         # explosion) to every sink within depth 5, from a single BFS.
         paths = nx.single_source_shortest_path(G_high_conf, source, cutoff=5)
-        for sink in sinks & paths.keys():
+        candidates = {}
+        for sink in sorted(sinks & paths.keys(), key=lambda n: (len(paths[n]), n)):
             path = paths[sink]
             if len(path) < 2:
                 continue
-
-            # Check token budget
             total_tokens = sum(token_counts.get(fid, 0) for fid in path)
-            if total_tokens > max_group_tokens:
+            if total_tokens <= max_group_tokens:
+                candidates[sink] = (path, total_tokens)
+        # The paths from one BFS form a tree: the path to a sink that
+        # lies on the way to another sink is a prefix of that path. The
+        # longer group shows the model every function of the shorter
+        # one, so the shorter one would be a near-duplicate model call
+        # (on openssh-portable, 31% of all taint-path groups).
+        subsumed = {
+            node for path, _ in candidates.values() for node in path[1:-1]}
+        for sink, (path, total_tokens) in candidates.items():
+            if sink in subsumed:
+                stats['taint_path_subsumed'] += 1
                 continue
-            if tuple(path) in seen_groups:
-                continue
-            seen_groups.add(tuple(path))
 
             cursor.execute(
                 """

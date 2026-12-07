@@ -227,7 +227,10 @@ Three ideas are kept from the original design:
   have clear inputs, and are what risk scoring and the call graph are
   about.
 - **Some bugs only exist across functions** (taint flow, TOCTOU, auth
-  chains), so high-risk call chains are also analysed as a group.
+  chains), so high-risk call chains are also analysed as a group: the
+  shortest call path from each input source to each dangerous sink
+  within five calls, except a path that lies inside a longer one from
+  the same source (the longer group already shows all of it).
 - **Several specialised lenses beat one general prompt.** Asked for
   "all vulnerabilities", a model tends to report the most obvious
   pattern and stop.

@@ -816,6 +816,30 @@ class TestPrioritisation(unittest.TestCase):
             self.db.execute("SELECT COUNT(*) FROM function_groups").fetchone()[0], count)
         self.assertTrue(again.get("reused_existing"))
 
+    def test_a_taint_path_inside_a_longer_one_is_not_a_group_of_its_own(self):
+        import networkx as nx
+        from scanner.callgraph import form_function_groups
+        db = make_db()
+        db.execute("INSERT INTO files (id, path, language, content_hash) "
+                   "VALUES (1, 'a.c', 'c', 'h')")
+        G = nx.DiGraph()
+        # recv_loop -> decode -> copy_a (sink) -> copy_b (sink)
+        for fid, name, body in ((1, "recv_loop", "recv(s, b, n, 0); decode(b);"),
+                                (2, "decode", "copy_a(b);"),
+                                (3, "copy_a", "memcpy(d, b, n); copy_b(d);"),
+                                (4, "copy_b", "strcpy(x, d);")):
+            db.execute("INSERT INTO functions (id, file_id, name, body, start_line, "
+                       "end_line, token_count) VALUES (?, 1, ?, ?, 1, 2, 10)",
+                       (fid, name, body))
+            G.add_node(fid, language="c")
+        for caller, callee in ((1, 2), (2, 3), (3, 4)):
+            G.add_edge(caller, callee, confidence=1.0)
+        stats = form_function_groups(G, db, 14000)
+        groups = [json.loads(r[0]) for r in db.execute(
+            "SELECT function_ids FROM function_groups WHERE group_type = 'taint_path'")]
+        self.assertEqual(groups, [[1, 2, 3, 4]])
+        self.assertEqual(stats["taint_path_subsumed"], 1)
+
 
 class TestContextBuilder(unittest.TestCase):
 
