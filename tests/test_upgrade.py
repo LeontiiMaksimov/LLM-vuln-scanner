@@ -614,6 +614,19 @@ class TestSchemaMigration(unittest.TestCase):
             [2, 2])
 
 
+class TestResumeRetries(unittest.TestCase):
+
+    def test_fuzz_targets_in_error_are_retried(self):
+        from scanner.db import reset_interrupted_work
+        db = make_db()
+        for name, status in (("a", "error"), ("b", "running"), ("c", "exhausted")):
+            db.execute("INSERT INTO fuzz_targets (kind, name, language, status) "
+                       "VALUES ('generated', ?, 'c', ?)", (name, status))
+        reset_interrupted_work(db)
+        self.assertEqual(dict(db.execute("SELECT name, status FROM fuzz_targets")),
+                         {"a": "pending", "b": "ready", "c": "exhausted"})
+
+
 class TestInventoryAndExtraction(unittest.TestCase):
 
     def _extract(self, text: str, language: str, suffix: str):
@@ -1222,6 +1235,34 @@ class TestJudge(unittest.TestCase):
         self.assertEqual(row["evidence_tier"], "crash_reproduced")
         self.assertEqual(self.requests, [])
 
+    def test_a_crash_found_while_the_judge_thinks_is_not_overwritten(self):
+        """The fuzzing lane raised the finding to the crash tier during the
+        judge call; the late FALSE_POSITIVE must not be written over it."""
+        from scanner.llm_client import LLMClient, LLMRouter
+        from scanner.verifier import judge_finding
+        finding = self.add_finding(1)
+        reply = {"verdict": "FALSE_POSITIVE", "reasoning": "bounded",
+                 "refuting_code": "if (n > sizeof(buf))"}
+        with FakeLLMServer(lambda r: json.dumps(reply)) as server:
+            self.config.llm = llm_config(server)
+            client = LLMClient(self.config.llm)
+            client.backend.resolve_model()
+            real = client.analyze
+
+            async def analyze(**kwargs):
+                self.db.execute(
+                    "UPDATE llm_findings SET evidence_tier = 'crash_reproduced' "
+                    "WHERE id = ?", (finding,))
+                return await real(**kwargs)
+            client.analyze = analyze
+            verdict = asyncio.run(judge_finding(
+                self.db, LLMRouter.single(client), self.config, None, finding))
+        status, tier = self.db.execute(
+            "SELECT verification_status, evidence_tier FROM llm_findings "
+            "WHERE id = ?", (finding,)).fetchone()
+        self.assertEqual((status, tier), (None, "crash_reproduced"))
+        self.assertIsNone(verdict)
+
     def test_judge_prompt_asks_for_refutation_with_the_blamed_code(self):
         self.judge(self.add_finding(1), {"verdict": "UNCERTAIN"})
         system = self.requests[0]["messages"][0]["content"]
@@ -1737,6 +1778,68 @@ class TestSandbox(unittest.TestCase):
         self.assertEqual(interfaces, ["lo"], result.output)
 
 
+class TestUnshareOnlySandbox(unittest.TestCase):
+    """The path taken on hosts without bubblewrap, forced here."""
+
+    def test_unshare_path_isolates_network_and_never_runs_as_root(self):
+        import pwd
+        import subprocess
+        from scanner.config import FuzzSandboxConfig
+        from scanner.fuzz.sandbox import Sandbox
+        flags = ["-n"] if os.geteuid() == 0 else ["-r", "-n"]
+        if not shutil.which("unshare") or subprocess.run(
+                ["unshare", *flags, "true"], capture_output=True).returncode:
+            self.skipTest("unshare -n does not work here")
+        sandbox = Sandbox(config=FuzzSandboxConfig(), network="unshare", filesystem="none")
+        if os.geteuid() == 0:
+            entry = pwd.getpwnam("nobody")
+            sandbox.drop_uid, sandbox.drop_gid, sandbox.drop_user = \
+                entry.pw_uid, entry.pw_gid, "nobody"
+        directory = tempfile.mkdtemp(prefix="vulnscan-unshare-")
+        os.chmod(directory, 0o755)
+        self.addCleanup(shutil.rmtree, directory, True)
+        work = os.path.join(directory, "work")
+        sandbox.make_writable_dir(work)
+        self.assertEqual(sandbox.wrap(["true"], cwd=work)[0], "unshare")
+        result = asyncio.run(sandbox.run(
+            ["sh", "-c", "id -u; echo x > inside; cat /proc/net/dev"],
+            cwd=work, timeout=30))
+        self.assertTrue(result.ok, result.output)
+        lines = result.output.strip().splitlines()
+        if os.geteuid() == 0:
+            self.assertNotEqual(lines[0], "0")
+        interfaces = [ln.split(":")[0].strip() for ln in lines if ":" in ln]
+        self.assertEqual(interfaces, ["lo"], result.output)
+        self.assertTrue(os.path.exists(os.path.join(work, "inside")))
+
+
+class TestRecipeFingerprint(unittest.TestCase):
+
+    def test_changing_the_compiler_reruns_the_recipe(self):
+        from scanner.config import FuzzingConfig, FuzzSandboxConfig
+        from scanner.fuzz.build import Builder
+        from scanner.fuzz.sandbox import Sandbox
+        sandbox = Sandbox.detect(FuzzSandboxConfig())
+        if sandbox.unusable_reason:
+            self.skipTest(sandbox.unusable_reason)
+        scratch = tempfile.mkdtemp(prefix="vulnscan-recipe-")
+        os.chmod(scratch, 0o755)
+        self.addCleanup(shutil.rmtree, scratch, True)
+        config = FuzzingConfig()
+        config.build.mode = "recipe"
+        config.build.setup_commands = ["echo $CC > used-compiler"]
+
+        def prepare(cc):
+            config.build.cc = cc
+            builder = Builder(config, sandbox, str(FIXTURE), make_db())
+            self.assertTrue(asyncio.run(builder.prepare(scratch)), builder.prepare_error)
+            with open(os.path.join(scratch, "build-tree", "used-compiler")) as f:
+                return f.read().strip()
+        self.assertEqual(prepare("clang"), shutil.which("clang"))
+        # Objects built by another compiler would not link: rebuild.
+        self.assertEqual(prepare("gcc"), shutil.which("gcc"))
+
+
 class TestCrashDeduplication(unittest.TestCase):
     """The lane's crash bookkeeping, with a scripted runner (no compiler)."""
 
@@ -2053,6 +2156,90 @@ class TestCrashDeduplication(unittest.TestCase):
             return self.lane._startup_task.cancelled()
 
         self.assertTrue(asyncio.run(scenario()))
+
+    def test_a_repaired_harness_that_crashes_the_same_way_is_retired(self):
+        target_id, path = next(iter(self.inputs.items()))
+        self.assertIsNotNone(self.process(target_id))
+        # Triage had blamed this target's (model-written) harness.
+        self.db.execute("UPDATE fuzz_crashes SET status = 'harness_fault'")
+        self.db.execute("UPDATE fuzz_targets SET status = 'ready' WHERE id = ?",
+                        (target_id,))
+        # The repaired harness hits the very same stack.
+        with open(path, "wb") as f:
+            f.write(b"AAAA")
+        self.assertIsNone(self.process(target_id))
+        status, message = self.db.execute(
+            "SELECT status, error_message FROM fuzz_targets WHERE id = ?",
+            (target_id,)).fetchone()
+        self.assertEqual(status, "harness_fault")
+        self.assertIn("still crashes", message)
+
+    def test_the_exported_harness_is_the_one_that_crashed(self):
+        from scanner.reporter import export_crash_artifacts
+        target_id, path = next(iter(self.inputs.items()))
+        work = os.path.dirname(path)
+        with open(os.path.join(work, "harness.c"), "w") as f:
+            f.write("/* the harness that crashed */\n")
+        with open(os.path.join(work, "build.sh"), "w") as f:
+            f.write("# build of the harness that crashed\n")
+        crash_id = self.process(target_id)
+        # A later repair rewrites the work directory.
+        with open(os.path.join(work, "harness.c"), "w") as f:
+            f.write("/* a repaired harness */\n")
+        with open(os.path.join(work, "build.sh"), "w") as f:
+            f.write("# a later build\n")
+        reproducer = self.db.execute(
+            "SELECT reproducer_path FROM fuzz_crashes WHERE id = ?", (crash_id,)).fetchone()[0]
+        out = os.path.join(self.dir, "artifacts")
+        entry = {"crash": {"id": crash_id, "reproducer_path": reproducer,
+                           "work_dir": work, "target_kind": "generated"}}
+        export_crash_artifacts([entry], out, str(FIXTURE))
+        exported = entry["crash"]["artifacts"]
+        with open(exported["harness.c"]) as f:
+            self.assertIn("crashed", f.read())
+        with open(exported["build.sh"]) as f:
+            self.assertIn("crashed", f.read())
+
+    def test_the_sighting_run_counts_as_a_reproduction_run(self):
+        from scanner.fuzz.runner import SliceResult
+        target_id, path = next(iter(self.inputs.items()))
+        work = os.path.dirname(path)
+        with open(os.path.join(work, "fuzzer"), "w") as f:
+            f.write("placeholder")
+        artifact = os.path.join(work, "crash-new")
+        with open(artifact, "wb") as f:
+            f.write(b"BBBB")
+
+        async def run_slice(work_dir, seconds, **kwargs):
+            return SliceResult(seconds=1.0, coverage=1, features=1, artifacts=[artifact])
+        self.lane.runner.run_slice = run_slice
+        self.runner.calls = 0
+        asyncio.run(self.lane._fuzz(target_id))
+        runs, successes = self.db.execute(
+            "SELECT repro_runs, repro_successes FROM fuzz_crashes").fetchone()
+        self.assertEqual((runs, successes), (2, 2))
+        # repro_runs = 2: one sighting run plus one more, not 1 + 2.
+        self.assertEqual(self.runner.calls, 2)
+
+    def test_a_crash_overrules_an_earlier_refutation(self):
+        self.db.execute("INSERT INTO files (id, path, language, loc, content_hash) "
+                        "VALUES (7, 'src/vp_parse.c', 'c', 50, 'h')")
+        self.db.execute("INSERT INTO functions (id, file_id, name, body, start_line, "
+                        "end_line, token_count) VALUES (7, 7, 'vp_parse_name', 'x', 5, 20, 50)")
+        finding = self.db.execute(
+            "INSERT INTO llm_findings (pass_number, lens, function_id, cwe, severity, "
+            "confidence, description, verification_status, verification_reasoning) "
+            "VALUES (4, 'memory_safety', 7, 'CWE-787', 'HIGH', 80, 'overflow', "
+            "'FALSE_POSITIVE', 'there is a guard')").lastrowid
+        target_id, _ = next(iter(self.inputs.items()))
+        self.db.execute("UPDATE fuzz_targets SET kind = 'existing', "
+                        "source_path = 'fuzz/vp_fuzz_message.c' WHERE id = ?", (target_id,))
+        self.assertIsNotNone(self.process(target_id))
+        status, tier, reasoning = self.db.execute(
+            "SELECT verification_status, evidence_tier, verification_reasoning "
+            "FROM llm_findings WHERE id = ?", (finding,)).fetchone()
+        self.assertEqual((status, tier), ("CONFIRMED", "crash_reproduced"))
+        self.assertIn("FALSE_POSITIVE", reasoning)
 
 
 class TestToolchainDetection(unittest.TestCase):

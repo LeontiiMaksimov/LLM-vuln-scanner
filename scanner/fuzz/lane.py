@@ -956,7 +956,10 @@ class FuzzLane:
             self.stats["seed_checks"] += 1
             _, report = await self.runner.run_input(target["work_dir"], path)
             if report.crashed:
-                await self._process_crash_input(target_id, path, origin=origin)
+                classify_frames(report, self.builder.target_roots(),
+                                [self._harness_file(target)])
+                await self._process_crash_input(
+                    target_id, path, origin=origin, first_run=report)
 
     # ══ Job: leftover crash inputs ═══════════════════════════
 
@@ -994,10 +997,11 @@ class FuzzLane:
             self._artifact_jobs.add(target_id)
             return
         leftovers = self._pending_artifacts(target["work_dir"])
-        for artifact in await self._distinct_crash_inputs(target, leftovers):
+        for artifact, first_run in await self._distinct_crash_inputs(target, leftovers):
             if self._stop:
                 break
-            await self._process_crash_input(target_id, artifact, origin="fuzz")
+            await self._process_crash_input(
+                target_id, artifact, origin="fuzz", first_run=first_run)
 
     # ══ Job: fuzz ════════════════════════════════════════════
 
@@ -1026,11 +1030,13 @@ class FuzzLane:
         self.stats["fuzz_seconds"] += result.seconds
 
         new_crashes = 0
-        for artifact in await self._distinct_crash_inputs(target, result.artifacts):
+        for artifact, first_run in await self._distinct_crash_inputs(
+                target, result.artifacts):
             if self._stop:
                 break
             if await self._process_crash_input(
-                    target_id, artifact, origin="fuzz") is not None:
+                    target_id, artifact, origin="fuzz",
+                    first_run=first_run) is not None:
                 new_crashes += 1
 
         total_seconds = target["fuzz_seconds"] + result.seconds
@@ -1076,7 +1082,8 @@ class FuzzLane:
 
     # ══ Crash handling ═══════════════════════════════════════
 
-    async def _distinct_crash_inputs(self, target: dict, artifacts: list[str]) -> list[str]:
+    async def _distinct_crash_inputs(
+            self, target: dict, artifacts: list[str]) -> list[tuple[str, SanitizerReport]]:
         """
         Reduce a slice's crash artifacts to one input per distinct, not
         yet known stack - the smallest one.
@@ -1084,7 +1091,9 @@ class FuzzLane:
         A shallow bug can produce dozens of artifacts in a slice. Taking
         "the first N" of them would let it hide a second, rarer bug found
         in the same slice, so every artifact (up to a generous cap) is
-        run once to learn its stack before any is processed in full.
+        run once to learn its stack before any is processed in full. That
+        run is returned with the input and counts as its first
+        reproduction run.
         """
         roots = self.builder.target_roots()
         harness_file = self._harness_file(target)
@@ -1092,7 +1101,7 @@ class FuzzLane:
         # minimise best and read best.
         ordered = sorted(artifacts, key=lambda p: (
             not os.path.basename(p).startswith("crash-"), os.path.getsize(p), p))
-        chosen: dict[str, str] = {}
+        chosen: dict[str, tuple[str, SanitizerReport]] = {}
         for index, artifact in enumerate(ordered):
             if self._stop:
                 break       # left on disk; picked up when the scan resumes
@@ -1113,7 +1122,7 @@ class FuzzLane:
             if self._is_duplicate_stack(digest, target):
                 _remove(artifact)
                 continue
-            chosen[digest] = artifact
+            chosen[digest] = (artifact, report)
         return list(chosen.values())
 
     def _is_duplicate_stack(self, digest: str, target: dict) -> bool:
@@ -1151,6 +1160,14 @@ class FuzzLane:
                 return False
         if status == "harness_fault" and known_target != target["id"]:
             return False
+        if status == "harness_fault" and target["kind"] != "existing":
+            # This target's own harness was blamed for this stack before,
+            # and it is crashing the same way again: the repaired harness
+            # is still broken, and every slice would only rediscover it.
+            self._set_target(
+                target["id"], status="harness_fault",
+                error_message="the repaired harness still crashes the same "
+                              "way as the faulty one")
         if status == "reproduced" and verdict != "target_bug" \
                 and target["kind"] == "existing" and known_target != target["id"]:
             return False
@@ -1161,15 +1178,19 @@ class FuzzLane:
         return True
 
     async def _process_crash_input(self, target_id: int, input_path: str,
-                                   origin: str) -> Optional[int]:
+                                   origin: str,
+                                   first_run: Optional[SanitizerReport] = None,
+                                   ) -> Optional[int]:
         """
         Process one crashing input; see _process_claimed_crash. Holds the
         claim on the input's stack hash for as long as that takes.
+        first_run: the report of a run of this input already made (and
+        classified) by the caller; it counts as reproduction run 1.
         """
         claimed: list[str] = []
         try:
             return await self._process_claimed_crash(
-                target_id, input_path, origin, claimed)
+                target_id, input_path, origin, claimed, first_run)
         except (asyncio.CancelledError, LLMUnavailableError):
             raise
         except Exception:
@@ -1213,7 +1234,9 @@ class FuzzLane:
             logger.warning("[fuzz] could not keep crash input %s for a retry", source)
 
     async def _process_claimed_crash(self, target_id: int, input_path: str,
-                                     origin: str, claimed: list[str]) -> Optional[int]:
+                                     origin: str, claimed: list[str],
+                                     first_run: Optional[SanitizerReport] = None,
+                                     ) -> Optional[int]:
         """
         Take one crashing input from "libFuzzer wrote a file" to either
         a reported finding or a recorded reason for not reporting it.
@@ -1233,7 +1256,10 @@ class FuzzLane:
         runs = max(1, self.cfg.repro_runs)
         reports: list[SanitizerReport] = []
         for attempt in range(1, runs + 1):
-            _, report = await self.runner.run_input(work_dir, input_path)
+            if attempt == 1 and first_run is not None:
+                report = first_run
+            else:
+                _, report = await self.runner.run_input(work_dir, input_path)
             if report.crashed:
                 classify_frames(report, roots, [harness_file])
                 reports.append(report)
@@ -1267,6 +1293,7 @@ class FuzzLane:
         self.sandbox.make_writable_dir(crash_dir)
         reproducer = os.path.join(crash_dir, "input")
         shutil.copyfile(input_path, reproducer)
+        self._snapshot_build(target, crash_dir)
         self.sandbox.give(crash_dir)
         if consistent and report.bug_type not in NON_FAULT_BUG_TYPES:
             minimized = os.path.join(crash_dir, "input.min")
@@ -1396,6 +1423,24 @@ class FuzzLane:
                 except Exception:
                     logger.debug("on_confirmed callback failed", exc_info=True)
         return crash_id
+
+    def _snapshot_build(self, target: dict, crash_dir: str) -> None:
+        """
+        Keep the harness and build script that produced this crash next
+        to its input. A model-written harness may be repaired, and with it
+        the work directory's harness.c and build.sh rewritten, after the
+        crash was found; the exported reproducer must be the one that
+        crashed.
+        """
+        harness = self._harness_file(target)
+        for source, name in ((harness, "harness" + os.path.splitext(harness)[1]),
+                             (os.path.join(target["work_dir"], "build.sh"), "build.sh")):
+            if not os.path.isfile(source):
+                continue
+            try:
+                shutil.copyfile(source, os.path.join(crash_dir, name))
+            except OSError as e:
+                logger.debug("could not snapshot %s: %s", source, e)
 
     def _not_reported(self, bug_type: str) -> bool:
         """Bug classes recorded as 'ignored' under the current config."""
@@ -1636,6 +1681,18 @@ class FuzzLane:
                 self.db.execute(
                     "UPDATE llm_findings SET crash_id = ? WHERE id = ?",
                     (crash_id, finding_id))
+                if tier == TIER_CRASH:
+                    # A judge that refuted it earlier was wrong: a report
+                    # must not show a reproduced crash as a false positive.
+                    self.db.execute(
+                        "UPDATE llm_findings SET verification_reasoning = "
+                        "'[Reproduced as crash ' || ? || '; the judge had said ' "
+                        "|| verification_status || '.] ' || "
+                        "COALESCE(verification_reasoning, ''), "
+                        "verification_status = 'CONFIRMED' "
+                        "WHERE id = ? AND verification_status IN "
+                        "('FALSE_POSITIVE', 'LIKELY_FALSE', 'UNCERTAIN')",
+                        (crash_id, finding_id))
                 confirmed.append(finding_id)
         self.stats["hypotheses_confirmed"] += len(confirmed)
         return confirmed

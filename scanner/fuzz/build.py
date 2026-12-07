@@ -166,9 +166,14 @@ class Builder:
         if self.cfg.copy_repo:
             tree = os.path.join(scratch_dir, "build-tree")
         stamp = os.path.join(scratch_dir, ".recipe-stamp")
+        # Everything that changes what the setup commands produce: objects
+        # built by another compiler (or another version of it, behind the
+        # same name) do not link with this one's sanitizer runtime.
         fingerprint = hashlib.sha256(
             "\n".join(self.cfg.setup_commands + self.cfg.cflags
-                      + self.cfg.cxxflags + self.cfg.sanitizers).encode()
+                      + self.cfg.cxxflags + self.cfg.sanitizers
+                      + [self.cc, self.cxx, _tool_identity(self.cc),
+                         _tool_identity(self.cxx), str(self.cfg.copy_repo)]).encode()
         ).hexdigest()
 
         self.source_root = tree
@@ -418,10 +423,11 @@ class Builder:
         rows = self.db.execute(
             """
             SELECT fi.path FROM functions f JOIN files fi ON f.file_id = fi.id
-            WHERE f.name = ? AND fi.language IN ('c', 'cpp')
+            WHERE (f.name = ? OR substr(f.name, -length(?) - 2) = '::' || ?)
+              AND fi.language IN ('c', 'cpp')
               AND fi.is_test = 0 AND fi.is_generated = 0
             """,
-            (name,),
+            (name, name, name),
         ).fetchall()
         candidates = [
             r[0] for r in rows
@@ -464,6 +470,16 @@ class Builder:
         best = min(matches, key=len)
         directory = best[:len(best) - len(header)].rstrip('/')
         return directory or "."
+
+
+def _tool_identity(path: str) -> str:
+    """Size and mtime of the compiler binary a name resolves to: changes
+    when the compiler is upgraded in place."""
+    try:
+        st = os.stat(os.path.realpath(path))
+    except OSError:
+        return ""
+    return f"{st.st_size}:{int(st.st_mtime)}"
 
 
 def _read(path: str) -> str:

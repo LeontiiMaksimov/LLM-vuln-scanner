@@ -319,7 +319,19 @@ def scan_overview(db: sqlite3.Connection) -> dict:
 
 # ─── Crash artefacts ─────────────────────────────────────────
 
+def _snapshot_dir(crash: dict) -> str:
+    """crashes/<hash>/ in the work dir: the input, and the harness and
+    build script as they were when the crash was found."""
+    return os.path.dirname(crash.get('reproducer_path') or '')
+
+
 def _harness_path(crash: dict, repo_root: str) -> Optional[str]:
+    snapshot = _snapshot_dir(crash)
+    if snapshot:
+        for name in ('harness.c', 'harness.cpp', 'harness.cc', 'harness.cxx'):
+            path = os.path.join(snapshot, name)
+            if os.path.isfile(path):
+                return path
     if crash.get('target_kind') == 'existing' and crash.get('harness_source_path'):
         path = os.path.join(repo_root, crash['harness_source_path'])
         return path if os.path.isfile(path) else None
@@ -352,7 +364,10 @@ def export_crash_artifacts(entries: list[dict], artifacts_dir: str,
             harness = _harness_path(crash, repo_root)
             if harness:
                 sources['harness' + os.path.splitext(harness)[1]] = harness
-            build_script = os.path.join(crash.get('work_dir') or '', 'build.sh')
+            build_script = os.path.join(_snapshot_dir(crash), 'build.sh')
+            if not _snapshot_dir(crash) or not os.path.isfile(build_script):
+                # Crashes recorded before snapshots were kept.
+                build_script = os.path.join(crash.get('work_dir') or '', 'build.sh')
             if os.path.isfile(build_script):
                 sources['build.sh'] = build_script
             for name, src in sources.items():

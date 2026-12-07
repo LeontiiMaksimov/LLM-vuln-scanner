@@ -142,10 +142,13 @@ def reset_interrupted_work(db: sqlite3.Connection) -> dict:
         "UPDATE function_groups SET scan_status = 'pending', error_message = NULL "
         "WHERE scan_status IN ('analyzing', 'error')"
     ).rowcount
+    # A target in 'error' hit an unexpected failure (a crashed slice, an
+    # exception while building): retried like the LLM items. 'pending'
+    # rebuilds it, without a model call when its harness is on disk.
     stats['fuzz_targets'] = db.execute(
         "UPDATE fuzz_targets SET status = CASE status "
         "WHEN 'running' THEN 'ready' ELSE 'pending' END "
-        "WHERE status IN ('running', 'building')"
+        "WHERE status IN ('running', 'building', 'error')"
     ).rowcount
     # Variant checks that were claimed but never completed.
     stats['variant_tasks'] = db.execute(

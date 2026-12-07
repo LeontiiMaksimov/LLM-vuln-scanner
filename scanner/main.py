@@ -1042,14 +1042,25 @@ async def run_scan(
             "WHERE fi.is_generated = 0 AND fi.is_test = 0 "
             "AND f.token_count >= ?", (config.filtering.min_function_tokens,)
         ).fetchone()
+        groups_pending = groups_failed = 0
+        if should_run_pass(5) and not fuzz_only:
+            groups_pending, groups_failed = db.execute(
+                "SELECT COALESCE(SUM(scan_status = 'pending'), 0), "
+                "COALESCE(SUM(scan_status = 'error'), 0) FROM function_groups"
+            ).fetchone()
         # A function whose model calls failed has not been analysed
         # either: the run is not complete until --resume has retried it.
-        complete = not (analysis_wanted and (pending or failed))
+        complete = not (analysis_wanted and (
+            pending or failed or groups_pending or groups_failed))
         problems = []
         if pending:
             problems.append(f"{pending} functions not analysed (time budget)")
         if failed:
             problems.append(f"{failed} functions whose model calls failed")
+        if groups_pending:
+            problems.append(f"{groups_pending} function groups not analysed (time budget)")
+        if groups_failed:
+            problems.append(f"{groups_failed} function groups whose model calls failed")
         end_run('complete' if complete else 'partial',
                 "" if complete else "; ".join(problems))
 
@@ -1072,6 +1083,11 @@ async def run_scan(
             console.print(
                 f"[yellow]{failed} functions were not fully analysed because "
                 f"model calls failed. Rerun with --resume to retry them.")
+        if (groups_pending or groups_failed) and analysis_wanted:
+            console.print(
+                f"[yellow]{groups_pending + groups_failed} function groups were "
+                f"not analysed (time budget or failed model calls). Rerun "
+                f"with --resume to continue.")
         _final_summary(report_stats)
         status.update(
             phase='done', elapsed_hours=elapsed / 3600,

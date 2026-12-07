@@ -244,15 +244,23 @@ async def judge_finding(
                 verdict = 'UNCERTAIN'
                 adjusted_confidence = min(adjusted_confidence, 50)
 
-    db.execute(
+    # The fuzzing lane may have reproduced this finding as a crash while
+    # the judge was thinking: execution outranks opinion, so the verdict
+    # is not written over it.
+    written = db.execute(
         """
         UPDATE llm_findings
         SET verification_status = ?, verification_reasoning = ?,
             adjusted_severity = ?, adjusted_confidence = ?
-        WHERE id = ?
+        WHERE id = ? AND evidence_tier NOT IN (?, ?)
         """,
-        (verdict, reasoning, adjusted_severity, adjusted_confidence, finding_id),
-    )
+        (verdict, reasoning, adjusted_severity, adjusted_confidence, finding_id,
+         TIER_CRASH, TIER_EXECUTED),
+    ).rowcount
+    if not written:
+        return db.execute(
+            "SELECT verification_status FROM llm_findings WHERE id = ?",
+            (finding_id,)).fetchone()[0]
     raise_tier(db, finding_id, tier_for_verdict(verdict))
     return verdict
 

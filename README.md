@@ -260,7 +260,8 @@ and other fuzz targets that reached the same defect.
 
 `<reports>/<project>_artifacts/crash_<id>/` holds everything needed to
 reproduce without the scan's scratch directory: `input`, `sanitizer.log`,
-the harness, `build.sh` and `REPRODUCE.txt`, which says how to
+the harness and `build.sh` as they were when the crash was found (a later
+harness repair does not change them), and `REPRODUCE.txt`, which says how to
 
 - re-run one crash with the binary the scan built (the command above;
   works while `<workdir>/fuzz` exists), and
