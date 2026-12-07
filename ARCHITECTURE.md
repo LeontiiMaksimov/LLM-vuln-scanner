@@ -332,6 +332,10 @@ interrupted on day three. So:
   keep their corpora, variant work is rebuilt from the database.
 - Starting without `--resume` moves an existing database aside instead
   of deleting it.
+- A progress line every `logging.progress_interval_seconds`, mirrored in
+  the status file, keeps a running scan observable without reading the
+  database; a reproduced crash is printed at once, unwrapped, with its
+  reproduce command.
 
 ---
 
