@@ -9,6 +9,13 @@
 -- - JSON columns store arrays/objects (call_sites, function_ids, etc)
 --   to avoid extra junction tables for many-to-many relationships
 -- - Designed to run in WAL mode on tmpfs for max write throughput
+--
+-- SCHEMA VERSION 2 (stored in PRAGMA user_version by scanner/db.py).
+-- Version 1 was the LLM-only scanner. Version 2 adds evidence tiers,
+-- work ordering and the fuzzing lane. scanner/db.py upgrades a v1
+-- database in place (new columns via ALTER TABLE, new tables from this
+-- file); columns marked [v2] below are the ones it adds. If you add a
+-- column to an existing table, add it to MIGRATIONS in db.py as well.
 -- ============================================================
 
 -- Files discovered during inventory.
@@ -52,17 +59,22 @@ CREATE TABLE IF NOT EXISTS functions (
     body            TEXT NOT NULL,                  -- full source text of the function
     token_count     INTEGER NOT NULL DEFAULT 0,     -- estimated LLM token count
     call_sites      TEXT,                           -- JSON array of called function names
-    risk_score      REAL DEFAULT 0,                 -- 0-100 risk priority
+    risk_score      REAL DEFAULT 0,                 -- 0-100 risk indicator sum
     scan_status     TEXT NOT NULL DEFAULT 'pending',
                     -- pending → analyzing → complete | skipped | error
     error_message   TEXT,
-    created_at      TEXT DEFAULT CURRENT_TIMESTAMP
+    created_at      TEXT DEFAULT CURRENT_TIMESTAMP,
+    priority        REAL DEFAULT 0                  -- [v2] analysis order: risk_score plus
+                                                    -- reachability / parser / recency boosts
+                                                    -- (uncapped, so the top of the queue
+                                                    -- is not one big tie at 100)
 );
 
 CREATE INDEX IF NOT EXISTS idx_funcs_file ON functions(file_id);
 CREATE INDEX IF NOT EXISTS idx_funcs_status ON functions(scan_status);
 CREATE INDEX IF NOT EXISTS idx_funcs_risk ON functions(risk_score DESC);
 CREATE INDEX IF NOT EXISTS idx_funcs_name ON functions(name);
+CREATE INDEX IF NOT EXISTS idx_funcs_priority ON functions(priority DESC);
 
 -- ------------------------------------------------------------
 
@@ -132,9 +144,13 @@ CREATE INDEX IF NOT EXISTS idx_sast_lines ON sast_findings(file_id, line_start);
 
 -- ------------------------------------------------------------
 
--- Findings from LLM analysis (Passes 4, 5, 6).
--- Each pass + lens combination produces findings here. The judge pass
--- (Pass 7) updates verification_status and adjusted_confidence.
+-- Findings: one row per reported issue, whatever found it.
+--   origin 'llm'      Passes 4, 5, 6 (pass_number + lens say which)
+--   origin 'variant'  variant analysis seeded by a confirmed finding
+--   origin 'fuzz'     a reproduced sanitizer crash (crash_id is set)
+-- The judge pass (Pass 7) updates verification_status and
+-- adjusted_confidence; the fuzzing lane raises evidence_tier.
+-- (The table keeps its v1 name so existing databases and queries work.)
 CREATE TABLE IF NOT EXISTS llm_findings (
     id                          INTEGER PRIMARY KEY AUTOINCREMENT,
     pass_number                 INTEGER NOT NULL,    -- 4, 5, or 6
@@ -160,7 +176,23 @@ CREATE TABLE IF NOT EXISTS llm_findings (
     -- Cross-reference flags (set during Pass 8 reporting):
     confirmed_by_sast           INTEGER DEFAULT 0,   -- SAST also flagged this
     confirmed_by_multiple_lenses INTEGER DEFAULT 0,  -- multiple Pass 4 lenses agreed
-    created_at                  TEXT DEFAULT CURRENT_TIMESTAMP
+    created_at                  TEXT DEFAULT CURRENT_TIMESTAMP,
+    -- [v2] everything below
+    origin                      TEXT NOT NULL DEFAULT 'llm',
+    evidence_tier               TEXT NOT NULL DEFAULT 'unverified',
+                                -- strongest first (scanner/evidence.py):
+                                --   crash_reproduced  sanitizer crash in target code,
+                                --                     reproduced on every re-run
+                                --   executed_check    an executed run supports it, short
+                                --                     of the above (see evidence.py)
+                                --   judge_confirmed   judge said CONFIRMED / LIKELY_TRUE
+                                --   unverified        everything else
+    crash_id                    INTEGER REFERENCES fuzz_crashes(id) ON DELETE SET NULL,
+    quote_verified              INTEGER,             -- 1/0: the code the model quoted as
+                                                     -- vulnerable does / does not occur in
+                                                     -- the function; NULL = nothing quoted
+    parent_finding_id           INTEGER              -- variant analysis: the confirmed
+                                                     -- finding this one was derived from
 );
 
 CREATE INDEX IF NOT EXISTS idx_llmf_function ON llm_findings(function_id);
@@ -168,6 +200,90 @@ CREATE INDEX IF NOT EXISTS idx_llmf_group ON llm_findings(group_id);
 CREATE INDEX IF NOT EXISTS idx_llmf_severity ON llm_findings(severity);
 CREATE INDEX IF NOT EXISTS idx_llmf_verification ON llm_findings(verification_status);
 CREATE INDEX IF NOT EXISTS idx_llmf_pass ON llm_findings(pass_number, lens);
+CREATE INDEX IF NOT EXISTS idx_llmf_tier ON llm_findings(evidence_tier);
+
+-- ------------------------------------------------------------
+
+-- [v2] Fuzz targets: one row per harness the fuzzing lane knows about.
+CREATE TABLE IF NOT EXISTS fuzz_targets (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind                TEXT NOT NULL,       -- existing   harness found in the repo
+                                             -- generated  model-written, for a high-risk function
+                                             -- hypothesis model-written, aimed at one finding
+    name                TEXT NOT NULL UNIQUE,-- filesystem-safe identifier
+    function_id         INTEGER REFERENCES functions(id) ON DELETE SET NULL,
+    source_path         TEXT,                -- existing: harness path relative to repo root
+    language            TEXT NOT NULL DEFAULT 'c',
+    priority            REAL NOT NULL DEFAULT 0,
+    status              TEXT NOT NULL DEFAULT 'pending',
+                        -- pending → building → ready ⇄ running → plateau | exhausted
+                        -- build_failed: no compilable harness within the attempt budget
+    hypothesis_ids      TEXT,                -- JSON array of llm_findings.id this target tests
+    work_dir            TEXT,                -- scratch dir: harness source, binary, corpus, crashes
+    build_command       TEXT,                -- exact compile+link command of the last good build
+    build_attempts      INTEGER NOT NULL DEFAULT 0,
+    slices              INTEGER NOT NULL DEFAULT 0,
+    fuzz_seconds        REAL NOT NULL DEFAULT 0,
+    coverage            INTEGER NOT NULL DEFAULT 0,   -- libFuzzer "cov" (edges)
+    features            INTEGER NOT NULL DEFAULT 0,   -- libFuzzer "ft"
+    executions          INTEGER NOT NULL DEFAULT 0,
+    crash_count         INTEGER NOT NULL DEFAULT 0,
+    error_message       TEXT,
+    created_at          TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_fuzzt_status ON fuzz_targets(status);
+CREATE INDEX IF NOT EXISTS idx_fuzzt_function ON fuzz_targets(function_id);
+
+-- ------------------------------------------------------------
+
+-- [v2] Crashes found by the fuzzing lane, one row per distinct
+-- sanitizer stack (stack_hash). The same bug reached again, through
+-- this or another harness, increments duplicate_count.
+CREATE TABLE IF NOT EXISTS fuzz_crashes (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_id           INTEGER NOT NULL REFERENCES fuzz_targets(id) ON DELETE CASCADE,
+    stack_hash          TEXT NOT NULL UNIQUE,
+    bug_type            TEXT NOT NULL,       -- heap-buffer-overflow, SEGV, ...
+    access              TEXT,                -- READ | WRITE, when the sanitizer says
+    summary             TEXT,                -- the sanitizer's SUMMARY line
+    frames              TEXT,                -- JSON array of {function, file, line}
+    top_function        TEXT,                -- first frame in target code
+    top_file            TEXT,
+    top_line            INTEGER,
+    function_id         INTEGER REFERENCES functions(id) ON DELETE SET NULL,
+    status              TEXT NOT NULL DEFAULT 'new',
+                        -- new → reproduced | flaky | harness_fault | ignored
+    repro_runs          INTEGER NOT NULL DEFAULT 0,
+    repro_successes     INTEGER NOT NULL DEFAULT 0,
+    reproducer_path     TEXT,                -- crashing input (minimised when possible)
+    input_size          INTEGER,
+    sanitizer_report    TEXT,                -- full report from a reproduction run
+    repro_command       TEXT,                -- exact command that reproduces it
+    triage_verdict      TEXT,                -- target_bug | harness_bug | unclear
+    triage_reasoning    TEXT,
+    triaged_by          TEXT,                -- 'rule:<name>' or 'model:<name>'
+    duplicate_count     INTEGER NOT NULL DEFAULT 0,
+    finding_id          INTEGER,             -- llm_findings row created for it
+    created_at          TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_fuzzc_target ON fuzz_crashes(target_id);
+CREATE INDEX IF NOT EXISTS idx_fuzzc_status ON fuzz_crashes(status);
+
+-- ------------------------------------------------------------
+
+-- [v2] Variant analysis bookkeeping: which sibling functions have been
+-- examined for the pattern of which confirmed finding. The primary key
+-- is what stops variant analysis from looping.
+CREATE TABLE IF NOT EXISTS variant_tasks (
+    origin_finding_id   INTEGER NOT NULL,
+    function_id         INTEGER NOT NULL REFERENCES functions(id) ON DELETE CASCADE,
+    status              TEXT NOT NULL DEFAULT 'pending',   -- pending | complete
+    created_at          TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (origin_finding_id, function_id)
+);
 
 -- ------------------------------------------------------------
 

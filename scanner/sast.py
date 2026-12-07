@@ -118,6 +118,9 @@ def run_semgrep(
     except subprocess.TimeoutExpired:
         print(f"[sast] Semgrep timed out after {config.semgrep.timeout_seconds}s")
         return 0
+    except OSError as e:
+        print(f"[sast] Semgrep could not be run: {e}")
+        return 0
 
     # Semgrep returns non-zero on findings; only fail on actual errors
     if result.returncode not in (0, 1):
@@ -142,6 +145,8 @@ def _store_semgrep_findings(
 ) -> int:
     """Insert Semgrep findings into sast_findings, joining by file path."""
     cursor = db.cursor()
+    # A re-run replaces the tool's earlier results instead of doubling them.
+    cursor.execute("DELETE FROM sast_findings WHERE tool = 'semgrep'")
     stored = 0
 
     for f in findings:
@@ -249,6 +254,9 @@ def run_cflow(
             )
         except subprocess.TimeoutExpired:
             continue
+        except OSError as e:
+            print(f"[sast] cflow could not be run: {e}")
+            break
 
         if result.returncode == 0:
             edges += _parse_cflow_output(result.stdout, db)
@@ -408,7 +416,7 @@ def run_bandit(
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=1800
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return 0
 
     try:
@@ -418,6 +426,7 @@ def run_bandit(
 
     findings = data.get('results', [])
     stored = 0
+    cursor.execute("DELETE FROM sast_findings WHERE tool = 'bandit'")
 
     for f in findings:
         try:
@@ -470,12 +479,9 @@ def run_all_sast(
     if config.semgrep.enabled:
         stats['semgrep'] = run_semgrep(repo_root, db, config)
 
-    # Only run cflow if we have C code
-    has_c = db.execute(
-        "SELECT COUNT(*) FROM files WHERE language = 'c'"
-    ).fetchone()[0] > 0
-    if has_c and config.cflow.enabled:
-        stats['cflow'] = run_cflow(repo_root, db, config)
+    # cflow is not run here: its output is call edges between functions,
+    # and functions only exist after Pass 2. The orchestrator calls
+    # run_cflow() after extraction.
 
     if config.bandit.enabled:
         stats['bandit'] = run_bandit(repo_root, db, config)

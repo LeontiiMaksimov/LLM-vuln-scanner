@@ -188,10 +188,13 @@ def get_git_modified_dates(rel_paths: list[str], repo_root: str) -> dict[str, st
     result: dict[str, str] = {}
 
     # Check git is available and we're in a repo
-    git_check = subprocess.run(
-        ['git', 'rev-parse', '--git-dir'],
-        capture_output=True, cwd=repo_root, timeout=5
-    )
+    try:
+        git_check = subprocess.run(
+            ['git', 'rev-parse', '--git-dir'],
+            capture_output=True, cwd=repo_root, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {p: '' for p in rel_paths}       # no usable git: no dates
     if git_check.returncode != 0:
         return {p: '' for p in rel_paths}
 
@@ -297,6 +300,7 @@ def run_inventory(
     total_loc = 0
     skipped_test = 0
     skipped_generated = 0
+    changed = 0
 
     for full_path, rel_path, language in discovered:
         # Read first 2KB for generated-marker detection
@@ -316,19 +320,39 @@ def run_inventory(
         if test and filtering.skip_test_files:
             skipped_test += 1
 
-        cursor.execute(
-            """
-            INSERT OR REPLACE INTO files
-                (path, language, framework, loc, last_modified,
-                 is_test, is_generated, content_hash, scan_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-            """,
-            (rel_path, language, framework_str, loc,
-             git_dates.get(rel_path, ''),
-             1 if test else 0,
-             1 if generated else 0,
-             content_hash)
-        )
+        values = (language, framework_str, loc, git_dates.get(rel_path, ''),
+                  1 if test else 0, 1 if generated else 0, content_hash)
+        known = cursor.execute(
+            "SELECT id, content_hash FROM files WHERE path = ?", (rel_path,)
+        ).fetchone()
+        if known is None:
+            cursor.execute(
+                """
+                INSERT INTO files
+                    (path, language, framework, loc, last_modified,
+                     is_test, is_generated, content_hash, scan_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                """,
+                (rel_path, *values)
+            )
+        elif known[1] != content_hash:
+            # The file changed since the last run on this database: its
+            # functions (and, by cascade, their findings) are stale.
+            # Updated in place - INSERT OR REPLACE would give the row a
+            # new id and silently delete everything that references it.
+            cursor.execute("DELETE FROM functions WHERE file_id = ?", (known[0],))
+            cursor.execute(
+                """
+                UPDATE files
+                SET language = ?, framework = ?, loc = ?, last_modified = ?,
+                    is_test = ?, is_generated = ?, content_hash = ?,
+                    scan_status = 'pending', error_message = NULL
+                WHERE id = ?
+                """,
+                (*values, known[0])
+            )
+            changed += 1
+        # Unchanged file: keep the row, its functions and their results.
 
         file_count += 1
         total_loc += loc
@@ -341,6 +365,7 @@ def run_inventory(
         'frameworks': sorted(frameworks),
         'skipped_test': skipped_test,
         'skipped_generated': skipped_generated,
+        'changed_since_last_run': changed,
     }
 
     return stats

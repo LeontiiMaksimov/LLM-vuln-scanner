@@ -30,14 +30,131 @@ from typing import Optional
 _snapshot_lock = threading.Lock()
 
 
+# Version of sql/schema.sql. Stored in PRAGMA user_version.
+SCHEMA_VERSION = 2
+
+# Columns added to pre-existing tables, per schema version:
+#   version -> [(table, column, column definition)]
+# New *tables* need no entry: schema.sql creates them (IF NOT EXISTS).
+MIGRATIONS: dict[int, list[tuple[str, str, str]]] = {
+    2: [
+        ("functions", "priority", "REAL DEFAULT 0"),
+        ("llm_findings", "origin", "TEXT NOT NULL DEFAULT 'llm'"),
+        ("llm_findings", "evidence_tier", "TEXT NOT NULL DEFAULT 'unverified'"),
+        ("llm_findings", "crash_id", "INTEGER"),
+        ("llm_findings", "quote_verified", "INTEGER"),
+        ("llm_findings", "parent_finding_id", "INTEGER"),
+    ],
+}
+
+
+class SchemaError(RuntimeError):
+    """The database cannot be used with this version of the scanner."""
+
+
+def _table_exists(db: sqlite3.Connection, table: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone() is not None
+
+
+def _columns(db: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
 def init_database(db: sqlite3.Connection, schema_path: str) -> None:
     """
-    Initialize the database from the schema file.
-    Idempotent: safe to call on existing databases (uses CREATE IF NOT EXISTS).
+    Create the schema, or bring an existing database up to date.
+
+    Idempotent. A database written by the v1 (LLM-only) scanner is
+    upgraded in place: its rows are kept, new columns get their defaults,
+    and already-judged findings are assigned their evidence tier.
+
+    Raises SchemaError for a database written by a newer scanner.
     """
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise SchemaError(
+            f"Database schema version {version} is newer than this "
+            f"scanner understands ({SCHEMA_VERSION}). Update the scanner, "
+            f"or point database.path at a new file."
+        )
+
+    # A v1 database has tables but user_version 0.
+    existing = _table_exists(db, "llm_findings")
+    upgraded_from = None
+    if existing and version < SCHEMA_VERSION:
+        upgraded_from = max(version, 1)
+        for target_version in range(upgraded_from + 1, SCHEMA_VERSION + 1):
+            for table, column, definition in MIGRATIONS.get(target_version, []):
+                if _table_exists(db, table) and column not in _columns(db, table):
+                    db.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                    )
+
     schema = Path(schema_path).read_text()
     db.executescript(schema)
+
+    if upgraded_from is not None and upgraded_from < 2:
+        # Rows judged by the v1 scanner get the tier their verdict earns.
+        db.execute(
+            "UPDATE llm_findings SET evidence_tier = 'judge_confirmed' "
+            "WHERE verification_status IN ('CONFIRMED', 'LIKELY_TRUE')"
+        )
+        db.execute("UPDATE functions SET priority = risk_score")
+
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     db.commit()
+
+
+def reset_interrupted_work(db: sqlite3.Connection) -> dict:
+    """
+    Make a database left behind by an interrupted scan resumable.
+
+    Items that were mid-flight ('analyzing', 'running', 'building') or
+    failed ('error') go back to 'pending'. Their partial, not-yet-judged
+    findings are removed first: the re-run produces them again, and as
+    new findings they go through hypothesis submission, the inline judge
+    and variant analysis like any other.
+    """
+    stats = {}
+    db.execute(
+        """
+        DELETE FROM llm_findings
+        WHERE verification_status IS NULL AND origin = 'llm'
+          AND evidence_tier = 'unverified'
+          AND (function_id IN (SELECT id FROM functions
+                               WHERE scan_status IN ('analyzing', 'error'))
+               OR group_id IN (SELECT id FROM function_groups
+                               WHERE scan_status IN ('analyzing', 'error')))
+        """
+    )
+    # 'error' items are retried too: the usual cause is a model endpoint
+    # that was down, which is exactly when a scan gets resumed.
+    stats['functions'] = db.execute(
+        "UPDATE functions SET scan_status = 'pending', error_message = NULL "
+        "WHERE scan_status IN ('analyzing', 'error')"
+    ).rowcount
+    stats['groups'] = db.execute(
+        "UPDATE function_groups SET scan_status = 'pending', error_message = NULL "
+        "WHERE scan_status IN ('analyzing', 'error')"
+    ).rowcount
+    stats['fuzz_targets'] = db.execute(
+        "UPDATE fuzz_targets SET status = CASE status "
+        "WHEN 'running' THEN 'ready' ELSE 'pending' END "
+        "WHERE status IN ('running', 'building')"
+    ).rowcount
+    # Variant checks that were claimed but never completed.
+    stats['variant_tasks'] = db.execute(
+        "DELETE FROM variant_tasks WHERE status != 'complete'"
+    ).rowcount
+    # Crashes whose processing was cut short would otherwise be taken
+    # for duplicates when found again, and never reported.
+    stats['fuzz_crashes'] = db.execute(
+        "DELETE FROM fuzz_crashes WHERE status = 'new'"
+    ).rowcount
+    db.commit()
+    return stats
 
 
 def open_db(db_path: str) -> sqlite3.Connection:

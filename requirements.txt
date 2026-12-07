@@ -1,61 +1,50 @@
 # Python dependencies for the vulnerability scanner.
 # Install with: pip install -r requirements.txt
 #
-# Tested with Python 3.11+ on Debian 12/13.
-# Ollama is installed separately (system-level) - see scripts/setup-debian.sh
+# Developed and tested with Python 3.13 on Linux. Python 3.11+ should
+# work (the code uses nothing newer) but has not been re-tested.
 #
-# NOTE: Semgrep is NOT in this file because it's large (~200MB) and the
-# setup script installs it separately. If you're installing manually:
-#   pip install semgrep
+# Not Python packages, installed separately (scripts/setup-debian.sh):
+#   - the LLM server (Strata, Ollama, or any OpenAI-compatible server)
+#   - clang + libFuzzer + sanitizer runtimes, for the fuzzing lane
+#   - bubblewrap, for fuzzing isolation
+#   - cflow and semgrep (optional static-analysis inputs; semgrep is
+#     large, ~200 MB:  pip install semgrep)
 
-# === LLM client (talks to Ollama's local API) ===
-# Ollama provides a clean Python client with sync and async APIs.
-# We use the async API for concurrent request batching.
-ollama>=0.4.0
-
-# === Code parsing (tree-sitter ecosystem) ===
+# === Code parsing (tree-sitter) ===
 tree-sitter>=0.23.0
-# tree-sitter-language-pack is the actively-maintained successor to
-# tree-sitter-languages (which is stuck at Python <3.12). Same idea:
-# one wheel bundles grammars for ~165 languages. Binary wheels are
-# published for recent CPython including 3.12 and 3.13.
-tree-sitter-language-pack>=0.4.0
-# If you prefer a slimmer install, comment out the line above and
-# install only what you need:
-#   tree-sitter-c, tree-sitter-cpp, tree-sitter-java, tree-sitter-python,
-#   tree-sitter-javascript, tree-sitter-go, tree-sitter-rust
-# extractor.py will fall back to per-language modules automatically.
+# One grammar wheel per language. The scanner needs the grammar for
+# every language in target.languages and refuses to start a scan when
+# none of them load (a missing grammar means zero functions extracted).
+tree-sitter-c>=0.23.0
+tree-sitter-cpp>=0.23.0
+tree-sitter-java>=0.23.0
+tree-sitter-python>=0.23.0
+tree-sitter-javascript>=0.23.0
+tree-sitter-typescript>=0.23.0
+tree-sitter-go>=0.23.0
+tree-sitter-rust>=0.23.0
+# The all-in-one bundles (tree-sitter-language-pack, tree-sitter-languages)
+# are still accepted as a fallback when a per-language wheel is absent,
+# but are no longer required: tree-sitter-language-pack 2.x removed the
+# get_parser() entry point the scanner used to depend on.
 
 # === Call graph analysis ===
-networkx>=3.2  # graph algorithms (SCC, simple paths, etc.)
+networkx>=3.2
 
 # === Configuration ===
-pyyaml>=6.0  # config.yaml loading
-# tomllib is in stdlib for Python 3.11+
+pyyaml>=6.0
 
-# === Async I/O ===
-# asyncio is in stdlib
-# We use aiofiles for async file reads of large source files
-aiofiles>=23.2.0
+# === Terminal output ===
+rich>=13.7.0
 
-# === Process management for SAST tools ===
-# subprocess is in stdlib (used for Semgrep, cflow, Bandit invocation)
-
-# === Progress reporting ===
-rich>=13.7.0  # pretty terminal output, progress bars, log highlighting
+# === LLM clients ===
+# OpenAI-compatible servers (Strata, llama.cpp, vLLM, ...) are reached
+# with the standard library; nothing to install.
+#
+# The Ollama backend needs Ollama's Python client. It is imported only
+# when llm.backend is "ollama", so you may drop this line otherwise.
+ollama>=0.4.0
 
 # === Optional: Bandit for Python target codebases ===
-# Only install if scanning Python codebases:
 # bandit[toml]>=1.7.7
-
-# === Optional: PyCG for higher-quality Python call graphs ===
-# pycg>=0.0.7
-
-# === Optional: Prometheus metrics (if you want monitoring) ===
-# prometheus-client>=0.19.0
-
-# === Development / testing (uncomment if developing) ===
-# pytest>=7.4.0
-# pytest-asyncio>=0.23.0
-# black>=24.0.0
-# ruff>=0.3.0

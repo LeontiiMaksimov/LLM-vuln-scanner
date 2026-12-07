@@ -30,45 +30,29 @@ import os
 import sqlite3
 from typing import Optional
 
-# tree-sitter imports.
+# tree-sitter grammars.
 #
-# Three install modes are supported, tried in order:
-#   1. `tree-sitter-language-pack` (actively maintained, works on Python 3.12+).
-#      This is what requirements.txt installs.
-#   2. `tree-sitter-languages` (legacy, capped at Python <3.12). Still works
-#      if you happen to have it installed from before.
-#   3. Per-language: `pip install tree-sitter tree-sitter-c tree-sitter-cpp ...`
-#      Used as a fallback when no bundle is available.
+# Three install modes are supported, tried in this order:
+#   1. Per-language wheels: `pip install tree-sitter-c tree-sitter-cpp ...`
+#      This is what requirements.txt installs. Each wheel carries its
+#      compiled grammar, so nothing is fetched at scan time and the API
+#      (`module.language()`) has been stable across releases.
+#   2. `tree-sitter-language-pack` 0.x or the legacy `tree-sitter-languages`
+#      bundle, through their get_parser().
+#   3. `tree-sitter-language-pack` 1.x/2.x, through get_language(). (Those
+#      releases dropped get_parser(); with only that package installed and
+#      no handling for it, every file used to parse to zero functions
+#      without an error.)
 #
-# We resolve grammars lazily on first use so a missing grammar for a
-# language we don't actually scan never errors.
+# Grammars are resolved lazily on first use, so a missing grammar for a
+# language that is not scanned never errors - and a missing grammar for
+# one that IS scanned is reported loudly (see missing_grammars()).
 
-from tree_sitter import Node, Parser
-
-_bundled_get_parser = None
-_HAVE_BUNDLED = False
-
-# Try the modern bundle first
-try:
-    from tree_sitter_language_pack import get_parser as _bundled_get_parser
-    _HAVE_BUNDLED = True
-except ImportError:
-    pass
-
-# Fall back to the legacy bundle (Python <3.12 only)
-if not _HAVE_BUNDLED:
-    try:
-        from tree_sitter_languages import get_parser as _bundled_get_parser
-        _HAVE_BUNDLED = True
-    except ImportError:
-        pass
+from tree_sitter import Language, Node, Parser
 
 # Cache of resolved parsers keyed by language identifier
 _PARSER_CACHE: dict[str, Parser] = {}
 
-# Per-language module names, used only when bundle is unavailable.
-# We import these lazily inside _get_parser() so missing optional
-# grammars don't break startup.
 _PER_LANG_MODULE = {
     'c': 'tree_sitter_c',
     'cpp': 'tree_sitter_cpp',
@@ -81,38 +65,71 @@ _PER_LANG_MODULE = {
 }
 
 
+def _parser_from_language(language_object) -> Parser:
+    if not isinstance(language_object, Language):
+        language_object = Language(language_object)     # PyCapsule
+    parser = Parser()
+    parser.language = language_object
+    return parser
+
+
+def _load_parser(language: str) -> Optional[Parser]:
+    import importlib
+
+    # 1. Per-language wheel.
+    module_name = _PER_LANG_MODULE.get(language)
+    if module_name:
+        try:
+            module = importlib.import_module(module_name)
+            # Most grammars expose language(); a few that ship several
+            # dialects expose language_<name>() (typescript, php).
+            factory = getattr(module, 'language', None) or \
+                getattr(module, f'language_{language}')
+            return _parser_from_language(factory())
+        except Exception:
+            pass
+
+    # 2. Bundles with get_parser().
+    for bundle in ('tree_sitter_language_pack', 'tree_sitter_languages'):
+        try:
+            parser = importlib.import_module(bundle).get_parser(language)
+            if parser is not None:
+                return parser
+        except Exception:
+            continue
+
+    # 3. Newer language-pack releases: get_language() only.
+    try:
+        pack = importlib.import_module('tree_sitter_language_pack')
+        return _parser_from_language(pack.get_language(language))
+    except Exception:
+        return None
+
+
 def _get_parser(language: str) -> Optional[Parser]:
     """
     Resolve a tree-sitter parser for the given language.
     Returns None if no grammar is available - caller should skip the file.
     """
-    if language in _PARSER_CACHE:
-        return _PARSER_CACHE[language]
-
-    parser: Optional[Parser] = None
-
-    if _HAVE_BUNDLED:
-        try:
-            parser = _bundled_get_parser(language)
-        except Exception:
-            parser = None
-
-    if parser is None and language in _PER_LANG_MODULE:
-        try:
-            import importlib
-            from tree_sitter import Language
-            mod = importlib.import_module(_PER_LANG_MODULE[language])
-            # Different per-language packages expose different APIs;
-            # the most common is mod.language() returning a PyCapsule.
-            lang_obj = Language(mod.language())
-            parser = Parser()
-            parser.language = lang_obj
-        except Exception:
-            parser = None
-
-    if parser is not None:
+    if language not in _PARSER_CACHE:
+        parser = _load_parser(language)
+        if parser is None:
+            return None
         _PARSER_CACHE[language] = parser
-    return parser
+    return _PARSER_CACHE[language]
+
+
+def missing_grammars(languages) -> list[str]:
+    """Languages from `languages` for which no tree-sitter grammar loads."""
+    return sorted(lang for lang in set(languages) if _get_parser(lang) is None)
+
+
+def grammar_install_hint(languages) -> str:
+    packages = " ".join(
+        _PER_LANG_MODULE[lang].replace('_', '-') for lang in languages
+        if lang in _PER_LANG_MODULE)
+    return f"pip install {packages}" if packages else \
+        "install a tree-sitter grammar for: " + ", ".join(languages)
 
 
 # ─── Per-language AST node type configuration ────────────────
@@ -155,11 +172,6 @@ IMPORT_NODES: dict[str, list[str]] = {
     'go': ['import_declaration'],
     'rust': ['use_declaration'],
 }
-
-# Cache parsers (one per language - they're not thread-safe but we
-# clone or reuse based on workload)
-_PARSER_CACHE: dict = {}
-
 
 def get_parser_for(language: str):
     """
