@@ -265,9 +265,17 @@ def scan_overview(db: sqlite3.Connection) -> dict:
         "SELECT COALESCE(SUM(fuzz_seconds), 0), COALESCE(SUM(executions), 0) "
         "FROM fuzz_targets").fetchone()
     run = db.execute(
-        "SELECT status FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()
+        "SELECT status, repo_root, notes FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()
+    files = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(loc), 0), COALESCE(SUM(is_test), 0), "
+        "COALESCE(SUM(is_generated), 0), GROUP_CONCAT(DISTINCT language) FROM files").fetchone()
     return {
         'run_status': run[0] if run else 'unknown',
+        'run_notes': (run[2] if run else None) or '',
+        'repo_root': run[1] if run else '',
+        'files': files[0], 'loc': files[1],
+        'files_test_skipped': files[2], 'files_generated_skipped': files[3],
+        'languages': sorted((files[4] or '').split(',')) if files[4] else [],
         'functions_total': sum(function_states.values()),
         'functions_analyzed': function_states.get('complete', 0),
         'functions_pending': function_states.get('pending', 0)
@@ -550,7 +558,8 @@ def build_json(entries: list[dict], overview: dict, discarded: list[dict],
         'finding_count': len(entries),
         'summary': {'by_evidence_tier': by_tier, 'by_severity': by_severity},
         'evidence_tiers': [
-            {'tier': tier, 'meaning': TIER_LABELS[tier]} for tier in TIERS],
+            {'tier': tier, 'label': TIER_LABELS[tier], 'meaning': _TIER_NOTES[tier]}
+            for tier in TIERS],
         # Strongest evidence first: findings[0] is the best the scan has.
         'findings': entries,
         'discarded_crashes': [
@@ -638,6 +647,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   table {{ border-collapse: collapse; font-size: 13px; }}
   td, th {{ border: 1px solid var(--border); padding: 4px 10px; text-align: left; }}
   .footer {{ color: var(--muted); font-size: 13px; margin-top: 40px; }}
+  .anchor {{ color: var(--muted); text-decoration: none; font-size: 13px; }}
+  .index {{ margin-bottom: 16px; }}
+  .index td {{ vertical-align: top; }}
+  #search {{ margin-left: 8px; padding: 6px 10px; width: 320px; background: var(--bg);
+             color: var(--fg); border: 1px solid var(--border); border-radius: 4px;
+             font-family: inherit; }}
 </style>
 </head>
 <body>
@@ -660,6 +675,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                       <div class="stat-label">Total entries ({count_critical} critical, {count_high} high)</div></div>
   </div>
 
+{index_html}
+
   <div class="filters">
     <strong>Filter:</strong>
     <button class="filter-btn active" onclick="filterFindings(event, 'all')">All</button>
@@ -667,6 +684,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <button class="filter-btn" onclick="filterFindings(event, 'CRITICAL')">Critical</button>
     <button class="filter-btn" onclick="filterFindings(event, 'HIGH')">High</button>
     <button class="filter-btn" onclick="filterFindings(event, 'verified')">Hide unverified</button>
+    <input id="search" type="search" placeholder="search file, function, CWE, text"
+           oninput="applyFilters()">
   </div>
 
   <div id="findings">
@@ -686,17 +705,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </div>
 
 <script>
+let currentFilter = 'all';
 function filterFindings(event, filter) {{
   document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
   event.target.classList.add('active');
-  document.querySelectorAll('.finding').forEach(el => {{
+  currentFilter = filter;
+  applyFilters();
+}}
+function applyFilters() {{
+  const text = (document.getElementById('search').value || '').toLowerCase();
+  document.querySelectorAll('.finding, tr.idx').forEach(el => {{
     const sev = el.dataset.severity;
     const tier = el.dataset.tier;
     let show = false;
-    if (filter === 'all') show = true;
-    else if (filter === 'executed') show = (tier === 'crash_reproduced' || tier === 'executed_check');
-    else if (filter === 'verified') show = (tier !== 'unverified');
-    else show = (sev === filter);
+    if (currentFilter === 'all') show = true;
+    else if (currentFilter === 'executed') show = (tier === 'crash_reproduced' || tier === 'executed_check');
+    else if (currentFilter === 'verified') show = (tier !== 'unverified');
+    else show = (sev === currentFilter);
+    if (show && text) show = el.textContent.toLowerCase().includes(text);
     el.style.display = show ? '' : 'none';
   }});
 }}
@@ -719,8 +745,22 @@ _TIER_NOTES = {
 }
 
 
+TIER_SHORT = {TIER_CRASH: 'reproduced crash', TIER_EXECUTED: 'executed check',
+              TIER_JUDGE: 'judge-confirmed', TIER_UNVERIFIED: 'unverified'}
+
+
+def _duration(seconds: float) -> str:
+    """12 s / 7 min / 3.4 h"""
+    seconds = float(seconds or 0)
+    if seconds < 120:
+        return f"{seconds:.0f} s"
+    if seconds < 7200:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
 def _html_escape(s) -> str:
-    if not s:
+    if s is None or s == '':
         return ''
     return (str(s)
             .replace('&', '&amp;')
@@ -775,8 +815,8 @@ def _render_crash_html(f: dict) -> str:
     return "\n".join(parts)
 
 
-def _render_finding_html(f: dict) -> str:
-    """Render a single report entry as HTML."""
+def _render_finding_html(f: dict, number: int = 0) -> str:
+    """Render a single report entry as HTML; `number` is its anchor."""
     e = _html_escape
     severity = _severity(f)
     tier = f.get('evidence_tier') or TIER_UNVERIFIED
@@ -796,6 +836,9 @@ def _render_finding_html(f: dict) -> str:
         badges.append('<span class="badge">variant of a confirmed bug</span>')
     if f.get('lens'):
         badges.append(f'<span class="badge">{e(f["lens"])}</span>')
+    if tier in (TIER_JUDGE, TIER_UNVERIFIED):
+        badges.append(f'<span class="badge" title="{e(_TIER_NOTES[tier])}">'
+                      f'{e(TIER_LABELS[tier])}</span>')
     if f.get('origin') != 'fuzz':
         badges.append(f'<span class="badge">judge: {e(verdict)}</span>')
         if f.get('quote_verified') == 0:
@@ -841,8 +884,9 @@ def _render_finding_html(f: dict) -> str:
             f'<div class="reasoning">{label}: {e(f["verification_reasoning"])}</div>')
 
     return f"""
-    <div class="finding tier-{tier}" data-severity="{severity}" data-tier="{tier}">
+    <div class="finding tier-{tier}" id="F{number}" data-severity="{severity}" data-tier="{tier}">
       <div class="finding-header">
+        <a class="anchor" href="#F{number}">#{number}</a>
         <span class="severity severity-{severity.lower()}">{severity}</span>
         <span class="cwe">{e(cwe)}</span>
         {' '.join(badges)}
@@ -862,16 +906,38 @@ def build_html(entries: list[dict], overview: dict, discarded: list[dict],
         counts[f.get('evidence_tier') or TIER_UNVERIFIED] += 1
 
     sections = []
+    index_rows = []
+    number = 0
     for tier in TIERS:
         in_tier = [f for f in entries if (f.get('evidence_tier') or TIER_UNVERIFIED) == tier]
         if not in_tier:
             continue
         sections.append(
-            f'<h2>{e(TIER_LABELS[tier])} ({len(in_tier)})</h2>'
+            f'<h2 id="tier-{tier}">{e(TIER_LABELS[tier])} ({len(in_tier)})</h2>'
             f'<p class="tier-note">{e(_TIER_NOTES[tier])}</p>')
-        sections.extend(_render_finding_html(f) for f in in_tier)
+        for f in in_tier:
+            number += 1
+            sections.append(_render_finding_html(f, number))
+            severity = _severity(f)
+            summary = ((f.get('crash') or {}).get('summary') or f.get('description') or '')
+            index_rows.append(
+                f'<tr class="idx" data-severity="{severity}" data-tier="{tier}">'
+                f'<td><a href="#F{number}">#{number}</a></td>'
+                f'<td>{e(TIER_SHORT.get(tier, tier))}</td><td>{e(severity)}</td>'
+                f'<td>{e(f.get("cwe") or "")}</td>'
+                f'<td>{e(f.get("file_path") or "")}:{e(f.get("start_line") or "")}</td>'
+                f'<td><code>{e(f.get("function_name") or "")}</code></td>'
+                f'<td>{e(summary[:140])}</td></tr>')
     if not entries:
         sections.append('<p>No findings to report.</p>')
+    index_html = ''
+    if index_rows:
+        index_html = (
+            f'<details class="index"{" open" if len(index_rows) <= 60 else ""}>'
+            f'<summary>Index of all {len(index_rows)} entries (click a number to jump)</summary>'
+            '<table><tr><th>#</th><th>Evidence</th><th>Severity</th><th>CWE</th>'
+            '<th>Location</th><th>Function</th><th>Summary</th></tr>'
+            + "".join(index_rows) + '</table></details>')
 
     banners = []
     if counts[TIER_CRASH]:
@@ -882,7 +948,15 @@ def build_html(entries: list[dict], overview: dict, discarded: list[dict],
             f'First: {e((first.get("crash") or {}).get("summary") or first.get("description"))}'
             f'<pre>{e((first.get("crash") or {}).get("repro_command"))}</pre></div>')
     analyzed, total = overview['functions_analyzed'], overview['functions_total']
-    status_bits = [
+    scope = (f"Scanned: {overview.get('repo_root') or '?'} - {overview.get('files', 0)} "
+             f"files ({', '.join(overview.get('languages') or []) or 'no languages'}), "
+             f"{overview.get('loc', 0):,} lines")
+    skipped = [f"{n} {what}" for n, what in (
+        (overview.get('files_test_skipped'), 'test files'),
+        (overview.get('files_generated_skipped'), 'generated files')) if n]
+    if skipped:
+        scope += f"; not analysed: {', '.join(skipped)}"
+    status_bits = [scope,
         f"LLM analysis: {analyzed} of {total} functions analysed"
         + (f", {overview['functions_pending']} still queued"
            if overview['functions_pending'] else "")
@@ -895,16 +969,23 @@ def build_html(entries: list[dict], overview: dict, discarded: list[dict],
             overview['fuzz_targets'].items()))
         status_bits.append(
             f"Fuzzing: targets {targets}; {overview['fuzz_executions']:,} executions "
-            f"in {overview['fuzz_cpu_seconds'] / 3600:.2f} CPU-hours; "
+            f"in {_duration(overview['fuzz_cpu_seconds'])} of fuzzing; "
             f"{overview['crashes_reproduced']} crash(es) reproduced, "
             f"{overview['crashes_discarded']} discarded")
     else:
         status_bits.append("Fuzzing: did not run (LLM-only scan)")
-    kind = '' if final else ' interim'
+    partial = overview.get('run_status') == 'partial'
+    kind = '' if final and not partial else ' interim'
+    heading = ''
+    if not final:
+        heading = ('<strong>Interim report - the scan is still running or was '
+                   'interrupted.</strong><br>')
+    elif partial:
+        heading = ('<strong>Partial scan: ' + e(overview.get('run_notes') or
+                   'not everything was analysed') + '. Rerun with --resume to '
+                   'finish it.</strong><br>')
     banners.append(
-        f'<div class="banner{kind}">'
-        + ('' if final else '<strong>Interim report - the scan is still running '
-           'or was interrupted.</strong><br>')
+        f'<div class="banner{kind}">' + heading
         + '<br>'.join(e(bit) for bit in status_bits) + '</div>')
 
     appendix = ''
@@ -926,6 +1007,7 @@ def build_html(entries: list[dict], overview: dict, discarded: list[dict],
         generated_at=time.strftime('%Y-%m-%d %H:%M:%S'),
         report_kind='final report' if final else 'INTERIM report',
         banner_html="\n".join(banners),
+        index_html=index_html,
         count_crash=counts[TIER_CRASH],
         count_executed=counts[TIER_EXECUTED],
         count_judge=counts[TIER_JUDGE],
