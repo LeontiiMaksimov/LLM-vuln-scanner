@@ -1,0 +1,613 @@
+"""
+End-to-end tests: the whole pipeline against tests/fixtures/vulnparse.
+
+The model is a scripted fake (tests/fake_llm.py) served over the real
+OpenAI-compatible protocol, so everything between "config file" and
+"report on disk" runs for real: inventory, extraction, call graph,
+prompt assembly, the HTTP client, finding storage, the judge, variant
+analysis, reporting - and, in the fuzzing test, clang, libFuzzer,
+AddressSanitizer and the sandbox.
+
+Run:
+    python -m unittest tests.test_e2e -v
+
+The fuzzing test needs clang with libFuzzer and the sanitizer runtimes.
+Where those are missing it is SKIPPED with the reason printed; set
+SCANNER_E2E_REQUIRE_FUZZ=1 to make that a failure instead (CI).
+SCANNER_E2E_KEEP=1 keeps the scratch directory for inspection.
+"""
+
+from __future__ import annotations
+import asyncio
+import io
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+PROJECT_ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from rich.console import Console                      # noqa: E402
+
+from scanner import main as scanner_main              # noqa: E402
+from scanner.config import apply_workdir, load_config  # noqa: E402
+from scanner.evidence import TIER_RANK                # noqa: E402
+from scanner.fuzz import toolchain                    # noqa: E402
+from tests.fake_llm import FakeLLMServer, VulnparseScript, call_kind  # noqa: E402
+
+FIXTURE = PROJECT_ROOT / "tests" / "fixtures" / "vulnparse"
+
+
+class EndToEndCase(unittest.TestCase):
+    """Common setup: a copy of the fixture, a fake model server, a config."""
+
+    def setUp(self) -> None:
+        self.base = tempfile.mkdtemp(prefix="vulnscan-e2e-")
+        # World-traversable: when the suite runs as root, builds and
+        # fuzzers run as an unprivileged user that must reach these.
+        os.chmod(self.base, 0o755)
+        self.repo = os.path.join(self.base, "repo")
+        shutil.copytree(FIXTURE, self.repo)
+        for root, dirs, files in os.walk(self.repo):
+            os.chmod(root, 0o755)
+            for name in files:
+                os.chmod(os.path.join(root, name), 0o644)
+        self.workdir = os.path.join(self.base, "out")
+        os.makedirs(self.workdir)
+
+        self.script = VulnparseScript()
+        self.server = FakeLLMServer(self.script, context_window=32768).start()
+
+        # Keep the scan's log next to its output; keep the console quiet.
+        self._log_handler = logging.FileHandler(os.path.join(self.base, "scan.log"))
+        self._log_handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        root_logger = logging.getLogger()
+        self._old_level = root_logger.level
+        root_logger.addHandler(self._log_handler)
+        root_logger.setLevel(logging.INFO)
+        self._console = mock.patch.object(
+            scanner_main, "console", Console(file=io.StringIO()))
+        self._console.start()
+
+    def tearDown(self) -> None:
+        self._console.stop()
+        root_logger = logging.getLogger()
+        root_logger.removeHandler(self._log_handler)
+        root_logger.setLevel(self._old_level)
+        self._log_handler.close()
+        self.server.stop()
+        if os.environ.get("SCANNER_E2E_KEEP"):
+            print(f"\n[e2e] kept {self.base}", file=sys.stderr)
+        else:
+            shutil.rmtree(self.base, ignore_errors=True)
+
+    # ── Helpers ──────────────────────────────────────────────
+
+    def make_config(self, base_url: str | None = None, **sections):
+        raw = {
+            "target": {"repo_root": self.repo, "project_name": "vulnparse",
+                       "languages": ["c", "cpp"]},
+            "llm": {
+                "backend": "strata",                # the OpenAI-compatible path
+                "base_url": base_url or self.server.base_url,
+                "max_concurrent_requests": 4,
+                "retry_backoff_seconds": [0, 0, 0],
+            },
+            "passes": {
+                "individual_analysis": {
+                    "enabled": True,
+                    "lenses": ["memory_safety", "input_validation"],
+                },
+            },
+            "sast": {"semgrep": {"enabled": False}, "cflow": {"enabled": False},
+                     "bandit": {"enabled": False}},
+            "limits": {"parser_threads": 1},
+            "output": {"live_report_interval_seconds": 0},
+            "fuzzing": {
+                "enabled": "auto", "workers": 3,
+                "slice_seconds": 6, "plateau_seconds": 4,
+                "max_seconds_per_target": 12, "input_timeout_seconds": 5,
+                "repro_runs": 3, "minimize_seconds": 2,
+                "max_generated_targets": 4,
+            },
+        }
+        for section, values in sections.items():
+            raw.setdefault(section, {}).update(values)
+        path = os.path.join(self.base, "config.yaml")
+        with open(path, "w") as f:
+            yaml.safe_dump(raw, f)
+        config = load_config(path)
+        apply_workdir(config, self.workdir)
+        return config
+
+    def scan(self, config, **kwargs) -> int:
+        return asyncio.run(scanner_main.run_scan(config, **kwargs))
+
+    def report(self, fmt: str = "json"):
+        path = os.path.join(self.workdir, "reports", f"vulnparse_latest.{fmt}")
+        self.assertTrue(os.path.isfile(path), f"missing report {path}")
+        with open(path) as f:
+            return json.load(f) if fmt in ("json", "sarif") else f.read()
+
+    def db(self) -> sqlite3.Connection:
+        db = sqlite3.connect(os.path.join(self.workdir, "scan.db"))
+        db.row_factory = sqlite3.Row
+        self.addCleanup(db.close)
+        return db
+
+    def entry_for(self, findings: list[dict], function: str) -> dict:
+        matches = [f for f in findings if f.get("function_name") == function]
+        self.assertEqual(
+            len(matches), 1,
+            f"expected exactly one report entry for {function}, got "
+            f"{[(m['id'], m['evidence_tier']) for m in matches]}")
+        return matches[0]
+
+    def assert_sorted_by_evidence(self, findings: list[dict]) -> None:
+        ranks = [TIER_RANK[f["evidence_tier"]] for f in findings]
+        self.assertEqual(ranks, sorted(ranks, reverse=True),
+                         "report entries are not ordered by evidence tier")
+
+
+# ═══════════════════════════════════════════════════════════════
+
+class TestLLMOnlyScan(EndToEndCase):
+    """The scan without a fuzzer: what the LLM lane alone must get right."""
+
+    def test_full_pipeline(self):
+        config = self.make_config()
+        code = self.scan(config, no_fuzz=True)
+        self.assertEqual(code, 0)
+
+        report = self.report()
+        findings = report["findings"]
+        self.assertEqual(report["report_kind"], "final")
+        self.assertEqual(report["scan"]["run_status"], "complete")
+        self.assert_sorted_by_evidence(findings)
+
+        # Planted bug 1: found by two lenses, stored once, judge-confirmed.
+        name = self.entry_for(findings, "vp_parse_name")
+        self.assertEqual(name["evidence_tier"], "judge_confirmed")
+        self.assertEqual(name["verification_status"], "CONFIRMED")
+        self.assertEqual(name["adjusted_severity"], "CRITICAL")
+        self.assertEqual(name["quote_verified"], 1)
+        self.assertEqual(name["confirmed_by_multiple_lenses"], 1)
+        self.assertIs(findings[0], name, "the confirmed critical bug must rank first")
+
+        # Planted bug 2: nobody reported it directly; variant analysis
+        # of the confirmed bug found it in the sibling function.
+        tag = self.entry_for(findings, "vp_parse_tag")
+        self.assertEqual(tag["origin"], "variant")
+        self.assertEqual(tag["parent_finding_id"], name["id"])
+        self.assertEqual(tag["evidence_tier"], "judge_confirmed")
+
+        # Planted bug 3: the judge "refuted" it by quoting a guard that
+        # is not in the code. The refutation is thrown out and the
+        # finding kept, at the lowest tier.
+        blob = self.entry_for(findings, "vp_parse_blob")
+        self.assertEqual(blob["verification_status"], "UNCERTAIN")
+        self.assertEqual(blob["evidence_tier"], "unverified")
+        self.assertIn("does not appear in the code", blob["verification_reasoning"])
+
+        # The safe decoy (refuted with a real guard) and the hallucinated
+        # finding (quoted code not in the source) are not reported.
+        reported = {f["function_name"] for f in findings}
+        self.assertNotIn("vp_parse_label", reported)
+        self.assertNotIn("vp_copy_bounded", reported)
+        db = self.db()
+        hallucinated = db.execute(
+            "SELECT lf.quote_verified, lf.confidence, lf.verification_status "
+            "FROM llm_findings lf JOIN functions f ON lf.function_id = f.id "
+            "WHERE f.name = 'vp_copy_bounded'").fetchone()
+        self.assertEqual(hallucinated["quote_verified"], 0)
+        self.assertLessEqual(hallucinated["confidence"], 30)
+        self.assertEqual(hallucinated["verification_status"], "FALSE_POSITIVE")
+
+        # Nothing was executed, and the report says so.
+        self.assertEqual(report["summary"]["by_evidence_tier"]["crash_reproduced"], 0)
+        html = self.report("html")
+        self.assertIn("did not run (LLM-only scan)", html)
+        self.assertNotIn("REPRODUCED CRASH", html)
+
+        # SARIF: same order, evidence tier on every result.
+        sarif = self.report("sarif")
+        results = sarif["runs"][0]["results"]
+        self.assertEqual(len(results), len(findings))
+        self.assertEqual(results[0]["properties"]["evidence_tier"], "judge_confirmed")
+        self.assertEqual(
+            results[0]["locations"][0]["logicalLocations"][0]["name"], "vp_parse_name")
+        self.assertGreater(results[0]["rank"], results[-1]["rank"])
+
+        # Every eligible function was analysed; none left mid-flight.
+        states = dict(db.execute(
+            "SELECT scan_status, COUNT(*) FROM functions GROUP BY scan_status"))
+        self.assertNotIn("analyzing", states)
+        self.assertNotIn("pending", states)
+        self.assertNotIn("error", states)
+
+        # The model was discovered from /v1/models, JSON mode was used,
+        # and lens gating kept unrelated lenses away.
+        self.assertIn("/v1/models", self.server.paths)
+        analysis = [r for r in self.server.requests if call_kind(r) == "analysis"]
+        self.assertTrue(all(r["model"] == "fake-model" for r in analysis))
+        self.assertTrue(all("response_format" in r for r in analysis))
+        self.assertGreater(self.script.kinds["judge"], 0)
+        self.assertGreater(self.script.kinds["variant"], 0)
+
+    def test_context_reaches_the_model(self):
+        """With a large window the prompt carries the header and the caller."""
+        config = self.make_config()
+        self.assertEqual(self.scan(config, no_fuzz=True), 0)
+        prompts = [
+            r["messages"][-1]["content"] for r in self.server.requests
+            if call_kind(r) == "analysis"
+            and "Function: `vp_parse_name" in r["messages"][-1]["content"]]
+        self.assertTrue(prompts)
+        prompt = prompts[0]
+        self.assertIn("#define VP_NAME_MAX", prompt)       # from include/vp.h
+        self.assertIn("case VP_T_NAME:", prompt)           # the caller's body
+        # Cache-friendly layout: the code comes before the lens instructions.
+        self.assertLess(prompt.index("## Function Body"), prompt.index("## Your Task"))
+
+    def test_small_context_window_falls_back_to_compact_prompts(self):
+        self.server.context_window = 8192
+        config = self.make_config()
+        self.assertEqual(self.scan(config, no_fuzz=True), 0)
+        findings = self.report()["findings"]
+        self.entry_for(findings, "vp_parse_name")
+        analysis = [r for r in self.server.requests if call_kind(r) == "analysis"]
+        # Compact layout: the lens prompt is the system prompt.
+        self.assertTrue(any("memory safety" in r["messages"][0]["content"]
+                            for r in analysis))
+
+    def test_server_without_json_mode(self):
+        """response_format rejected: degrade once, keep going."""
+        self.server.supports_response_format = False
+        config = self.make_config()
+        self.assertEqual(self.scan(config, no_fuzz=True), 0)
+        self.entry_for(self.report()["findings"], "vp_parse_name")
+        with_format = [r for r in self.server.requests if "response_format" in r]
+        self.assertEqual(with_format, [], "rejected requests must not reach the script")
+
+    def test_findings_confirmed_only_in_the_final_judge_pass_still_seed_variants(self):
+        """inline_judge off: Pass 7 confirms, then variant analysis runs."""
+        config = self.make_config(analysis={"inline_judge": False})
+        self.assertEqual(self.scan(config, no_fuzz=True), 0)
+        findings = self.report()["findings"]
+        self.entry_for(findings, "vp_parse_name")
+        variant = self.entry_for(findings, "vp_parse_tag")
+        self.assertEqual(variant["origin"], "variant")
+        # ...and the variant finding was itself judged.
+        self.assertIn(variant["verification_status"], ("CONFIRMED", "LIKELY_TRUE"))
+
+    def test_missing_fuzzing_toolchain_degrades_to_llm_only_and_says_so(self):
+        no_compiler = {"build": {"cc": "no-such-clang", "cxx": "no-such-clang++"}}
+        config = self.make_config(fuzzing=dict(no_compiler, enabled="auto"))
+        self.assertEqual(self.scan(config), 0)
+        self.entry_for(self.report()["findings"], "vp_parse_name")
+        log = Path(self.base, "scan.log").read_text()
+        self.assertIn("FUZZING IS OFF", log)
+        self.assertIn("no-such-clang", log)
+        self.assertIn("LLM-only", log)
+
+        # Asked for explicitly, a missing toolchain is an error, not a surprise.
+        config = self.make_config(fuzzing=dict(no_compiler, enabled=True))
+        self.assertEqual(self.scan(config), 4)
+
+    def test_time_budget_stops_early_and_resume_finishes(self):
+        config = self.make_config(analysis={"time_budget_hours": 1e-9})
+        self.assertEqual(self.scan(config, no_fuzz=True), 0)
+        report = self.report()
+        self.assertEqual(report["scan"]["run_status"], "partial")
+        self.assertGreater(report["scan"]["functions_pending"], 0)
+
+        config = self.make_config()
+        self.assertEqual(self.scan(config, no_fuzz=True, resume=True), 0)
+        report = self.report()
+        self.assertEqual(report["scan"]["run_status"], "complete")
+        self.assertEqual(report["scan"]["functions_pending"], 0)
+        self.entry_for(report["findings"], "vp_parse_name")
+
+    def test_model_outage_keeps_results_and_resume_completes(self):
+        """The endpoint dies mid-scan: exit 7, interim report, clean resume."""
+        calls = {"n": 0}
+        inner = self.script
+
+        def dies_after_a_while(request):
+            if call_kind(request) == "analysis":
+                calls["n"] += 1
+                if calls["n"] == 6:
+                    # Close the listening socket: later calls are refused.
+                    import threading
+                    threading.Thread(target=self.server.stop, daemon=True).start()
+            return inner(request)
+
+        self.server.script = dies_after_a_while
+        config = self.make_config()
+        code = self.scan(config, no_fuzz=True)
+        self.assertEqual(code, 7)
+        interim = self.report()
+        self.assertEqual(interim["report_kind"], "interim")
+        db = self.db()
+        self.assertEqual(db.execute(
+            "SELECT status FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()[0],
+            "failed")
+
+        # Bring a server back (new port) and resume in the same workdir.
+        revived = FakeLLMServer(inner, context_window=32768).start()
+        try:
+            config = self.make_config(base_url=revived.base_url)
+            self.assertEqual(self.scan(config, no_fuzz=True, resume=True), 0)
+        finally:
+            revived.stop()
+        report = self.report()
+        self.assertEqual(report["scan"]["run_status"], "complete")
+        self.assertEqual(report["scan"]["functions_pending"], 0)
+        findings = report["findings"]
+        self.entry_for(findings, "vp_parse_name")
+        self.entry_for(findings, "vp_parse_tag")
+        # No duplicates from the interrupted function being redone.
+        db = self.db()
+        per_function = db.execute(
+            "SELECT f.name, COUNT(*) FROM llm_findings lf "
+            "JOIN functions f ON lf.function_id = f.id "
+            "WHERE lf.origin = 'llm' GROUP BY f.name").fetchall()
+        self.assertTrue(all(count == 1 for _, count in per_function), per_function)
+
+    def test_dry_run_needs_no_model(self):
+        self.server.stop()
+        self.server = FakeLLMServer(self.script).start()   # tearDown stops this one
+        config = self.make_config(base_url="http://127.0.0.1:9/v1")  # nothing listens
+        self.assertEqual(self.scan(config, dry_run=True), 0)
+        self.assertEqual(self.report()["findings"], [])
+
+    def test_ollama_backend_still_works(self):
+        """A v1-style config (no llm.backend) drives the Ollama protocol."""
+        config = self.make_config()
+        config.llm.backend = "ollama"
+        config.llm.host = self.server.ollama_host
+        config.llm.base_url = ""
+        config.llm.model = "fake-model"
+        self.assertEqual(self.scan(config, no_fuzz=True), 0)
+        self.entry_for(self.report()["findings"], "vp_parse_name")
+        self.assertIn("/api/chat", self.server.paths)
+        self.assertNotIn("/v1/chat/completions", self.server.paths)
+
+
+# ═══════════════════════════════════════════════════════════════
+
+class TestFuzzingScan(EndToEndCase):
+    """The scan with both lanes: must find and reproduce a planted crash."""
+
+    def require_toolchain(self, config):
+        caps = asyncio.run(toolchain.detect(
+            config.fuzzing, config.target.repo_root, config.target.languages))
+        if not caps.enabled:
+            message = f"fuzzing toolchain unavailable: {caps.reason}"
+            if os.environ.get("SCANNER_E2E_REQUIRE_FUZZ"):
+                self.fail(message)
+            self.skipTest(message)
+        return caps
+
+    def run_reproducer(self, command: str) -> subprocess.CompletedProcess:
+        """Run the report's reproduce command exactly as printed."""
+        if os.geteuid() == 0:
+            # The suite may run as root; a crash reproducer never should.
+            command = f"setpriv --reuid=65534 --regid=65534 --clear-groups sh -c {json.dumps(command)}"
+        return subprocess.run(
+            command, shell=True, capture_output=True, text=True, timeout=120)
+
+    def test_finds_and_reproduces_planted_crashes(self):
+        config = self.make_config(fuzzing={"enabled": True})
+        caps = self.require_toolchain(config)
+
+        code = self.scan(config)
+        self.assertEqual(code, 0)
+
+        report = self.report()
+        findings = report["findings"]
+        self.assertTrue(findings)
+        self.assert_sorted_by_evidence(findings)
+
+        # ── The headline: a reproduced crash, ranked first ──────
+        top = findings[0]
+        self.assertEqual(top["evidence_tier"], "crash_reproduced")
+        self.assertIsNotNone(top["crash"])
+
+        # Planted bug 1 is confirmed deterministically: the model's
+        # finding became a fuzz hypothesis whose seed input crashes.
+        name = self.entry_for(findings, "vp_parse_name")
+        self.assertEqual(name["evidence_tier"], "crash_reproduced")
+        self.assertEqual(name["origin"], "fuzz")
+        crash = name["crash"]
+        self.assertEqual(crash["bug_type"], "heap-buffer-overflow")
+        self.assertEqual(crash["repro_successes"], crash["repro_runs"])
+        self.assertEqual(crash["triage_verdict"], "target_bug")
+        self.assertEqual(crash["top_function"], "vp_parse_name")
+        # The LLM finding that predicted it is merged in, not listed twice.
+        merged_origins = {m["origin"] for m in name["members"]}
+        self.assertIn("llm", merged_origins)
+        self.assertIn("fuzz", merged_origins)
+
+        # The reproduce command from the report really reproduces it.
+        self.assertTrue(os.path.isfile(crash["reproducer_path"]))
+        rerun = self.run_reproducer(crash["repro_command"])
+        self.assertNotEqual(rerun.returncode, 0, rerun.stderr[-2000:])
+        self.assertIn("AddressSanitizer: heap-buffer-overflow", rerun.stderr)
+        self.assertIn("vp_parse_name", rerun.stderr)
+
+        # Artefacts were exported next to the report.
+        artifacts = crash["artifacts"]
+        for key in ("input", "sanitizer.log", "REPRODUCE.txt", "build.sh"):
+            self.assertTrue(os.path.isfile(artifacts[key]), key)
+        with open(artifacts["input"], "rb") as f:
+            self.assertGreater(len(f.read()), 32)      # > VP_NAME_MAX bytes
+
+        # ... and are enough to rebuild the target elsewhere and crash it
+        # again, as REPRODUCE.txt says.
+        rebuild = os.path.join(self.base, "rebuild")
+        shutil.copytree(os.path.dirname(artifacts["input"]), rebuild)
+        if os.geteuid() == 0:
+            shutil.chown(rebuild, 65534, 65534)
+        os.chmod(rebuild, 0o777)
+        rebuilt = self.run_reproducer(
+            f"cd {rebuild} && sh build.sh && ./fuzzer input")
+        self.assertNotEqual(rebuilt.returncode, 0)
+        self.assertIn("AddressSanitizer: heap-buffer-overflow", rebuilt.stderr)
+
+        # ── The other planted bugs, found by the fuzzer itself ──
+        crashed_functions = {
+            f["crash"]["top_function"] for f in findings
+            if f["evidence_tier"] == "crash_reproduced" and f.get("crash")}
+        self.assertIn("vp_parse_tag", crashed_functions,
+                      "the off-by-one in vp_parse_tag was not reproduced")
+        self.assertIn("vp_checksum", crashed_functions,
+                      "the underflow in vp_parse_blob was not reproduced")
+        # Bug 3: the judge had called it a false positive on the strength
+        # of an invented guard. Execution overrides opinion.
+        db = self.db()
+        blob = db.execute(
+            "SELECT lf.evidence_tier, lf.crash_id FROM llm_findings lf "
+            "JOIN functions f ON lf.function_id = f.id "
+            "WHERE f.name = 'vp_parse_blob' AND lf.origin = 'llm'").fetchone()
+        self.assertEqual(blob["evidence_tier"], "crash_reproduced")
+        self.assertIsNotNone(blob["crash_id"])
+
+        # ── What must NOT be in the report ──────────────────────
+        reported = {f["function_name"] for f in findings}
+        self.assertNotIn("vp_parse_label", reported)       # safe decoy
+        self.assertNotIn("vp_copy_bounded", reported)      # safe decoy
+        # ... although harnesses for both crashed. Those crashes were
+        # recognised as harness faults and discarded:
+        discarded = {(c["target_name"], c["status"], c["triaged_by"])
+                     for c in report["discarded_crashes"]}
+        by_rule = [d for d in discarded
+                   if "vp_parse_label" in d[0] and d[1] == "harness_fault"
+                   and d[2].startswith("rule:")]
+        by_model = [d for d in discarded
+                    if "vp_copy_bounded" in d[0] and d[1] == "harness_fault"
+                    and d[2].startswith("model:")]
+        self.assertTrue(by_rule, f"no rule-triaged harness fault in {discarded}")
+        self.assertTrue(by_model, f"no model-triaged harness fault in {discarded}")
+
+        # ── The loops that had to run ───────────────────────────
+        self.assertGreaterEqual(self.script.compile_fix_requests, 1,
+                                "the compile-fix loop was not exercised")
+        self.assertGreaterEqual(self.script.harness_repair_requests, 1,
+                                "the harness repair path was not exercised")
+        targets = {r["name"]: dict(r) for r in db.execute("SELECT * FROM fuzz_targets")}
+        existing = [t for t in targets.values() if t["kind"] == "existing"]
+        self.assertEqual(len(existing), 1, "the repository's own harness was not found")
+        self.assertGreater(existing[0]["executions"], 0)
+        name_target = [t for t in targets.values()
+                       if t["function_id"] and "vp_parse_name" in t["name"]]
+        self.assertTrue(name_target)
+        self.assertGreaterEqual(name_target[0]["build_attempts"], 2)
+
+        # ── HTML and SARIF make the crash impossible to miss ────
+        html = self.report("html")
+        self.assertIn("REPRODUCED CRASH", html)
+        self.assertIn("reproduced crash", html.split("<h2>")[0].lower())   # top banner
+        banner = html.split('class="stats"')[0]
+        self.assertIn("./fuzzer", banner)                  # the command, up top
+        sarif = self.report("sarif")
+        first = sarif["runs"][0]["results"][0]
+        self.assertEqual(first["properties"]["evidence_tier"], "crash_reproduced")
+        self.assertIn("reproduce_command", first["properties"])
+        self.assertTrue(first["stacks"][0]["frames"])
+        self.assertTrue(first["message"]["text"].startswith("[REPRODUCED CRASH]"))
+
+        # ── Sandbox: fuzzers did not run as root ────────────────
+        if os.geteuid() == 0:
+            self.assertTrue(caps.sandbox.drop_user)
+            work_dir = existing[0]["work_dir"]
+            owner = os.stat(os.path.join(work_dir, "fuzzer")).st_uid
+            self.assertNotEqual(owner, 0, "the fuzz binary was built as root")
+
+    def test_fuzz_only_with_existing_harness_needs_no_model(self):
+        """--fuzz-only with no model endpoint: the repo's own harness runs."""
+        self.server.stop()
+        self.server = FakeLLMServer(self.script).start()
+        config = self.make_config(
+            base_url="http://127.0.0.1:9/v1",
+            fuzzing={"enabled": True, "generate_harnesses": False})
+        self.require_toolchain(self.make_config(fuzzing={"enabled": True}))
+
+        self.assertEqual(self.scan(config, dry_run=False, pass_filter="0,1,2,3"), 0)
+        self.assertEqual(self.scan(config, fuzz_only=True, resume=True), 0)
+
+        findings = self.report()["findings"]
+        self.assertTrue(findings)
+        for finding in findings:
+            # A project harness plus a symbolized stack needs no model
+            # to be believed.
+            self.assertEqual(finding["evidence_tier"], "crash_reproduced")
+            self.assertEqual(finding["crash"]["target_kind"], "existing")
+            self.assertEqual(finding["crash"]["triaged_by"], "rule:project_harness")
+        self.assertEqual(self.server.requests, [])
+
+    RECIPE = {
+        "mode": "recipe",
+        "setup_commands": ['make libvp.a CC="$CC" CFLAGS="$CFLAGS"'],
+        "link_args": ["libvp.a"],
+        "include_dirs": ["include"],
+    }
+
+    def test_recipe_build_links_harnesses_against_the_projects_own_build(self):
+        """build.mode recipe: `make` in a copy of the repo, then link."""
+        self.server.stop()
+        config = self.make_config(
+            base_url="http://127.0.0.1:9/v1",
+            fuzzing={"enabled": True, "generate_harnesses": False,
+                     "build": self.RECIPE})
+        self.require_toolchain(self.make_config(fuzzing={"enabled": True}))
+
+        self.assertEqual(self.scan(config, fuzz_only=True), 0)
+
+        # The scanned tree is untouched: the library was built in a copy.
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "libvp.a")))
+        tree = os.path.join(self.workdir, "fuzz", "build-tree")
+        self.assertTrue(os.path.isfile(os.path.join(tree, "libvp.a")))
+
+        findings = self.report()["findings"]
+        entry = self.entry_for(findings, "vp_parse_name")
+        self.assertEqual(entry["evidence_tier"], "crash_reproduced")
+        # Frames from the build copy are mapped back to repository paths.
+        self.assertEqual(entry["file_path"], "src/vp_parse.c")
+        build_script = Path(
+            self.workdir, "fuzz", "targets", entry["crash"]["target_name"],
+            "build.sh").read_text()
+        self.assertIn("libvp.a", build_script)
+        self.assertNotIn("vp_parse.c", build_script)     # not compiled a second time
+        result = self.run_reproducer(entry["crash"]["repro_command"])
+        self.assertIn("AddressSanitizer", result.stdout + result.stderr)
+
+    def test_failing_build_recipe_is_an_error_in_fuzz_only_mode(self):
+        self.server.stop()
+        recipe = dict(self.RECIPE, setup_commands=["echo configure: error: no libfoo; exit 3"])
+        config = self.make_config(
+            base_url="http://127.0.0.1:9/v1",
+            fuzzing={"enabled": True, "generate_harnesses": False, "build": recipe})
+        self.require_toolchain(self.make_config(fuzzing={"enabled": True}))
+
+        self.assertEqual(self.scan(config, fuzz_only=True), 4)
+        self.assertIn("configure: error: no libfoo",
+                      Path(self.base, "scan.log").read_text())
+        self.assertEqual(self.db().execute(
+            "SELECT status FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()[0],
+            "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

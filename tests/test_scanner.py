@@ -30,12 +30,21 @@ def _get_schema() -> str:
     return (PROJECT_ROOT / 'sql' / 'schema.sql').read_text()
 
 
+_OPEN_DBS: list[sqlite3.Connection] = []
+
+
 def _make_db() -> sqlite3.Connection:
     """Create an in-memory DB with schema applied and row_factory set."""
     db = sqlite3.connect(':memory:')
     db.row_factory = sqlite3.Row
     db.executescript(_get_schema())
+    _OPEN_DBS.append(db)
     return db
+
+
+def tearDownModule():
+    while _OPEN_DBS:
+        _OPEN_DBS.pop().close()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -59,9 +68,15 @@ class TestConfig(unittest.TestCase):
                 yaml.dump(raw, f)
             cfg = load_config(str(patched))
             self.assertEqual(cfg.target.project_name, 'OpenBSD')
-            self.assertEqual(cfg.llm.model, 'gemma4:31b')
+            # The example targets a Strata server and lets the scanner
+            # discover the model; the Ollama settings keep their defaults.
+            self.assertEqual(cfg.llm.backend, 'strata')
+            self.assertEqual(cfg.llm.model, '')
+            self.assertEqual(cfg.llm.endpoint, 'http://127.0.0.1:8080/v1')
+            self.assertEqual(cfg.llm.context_window, 131072)
             self.assertEqual(cfg.llm.host, 'http://127.0.0.1:11434')
             self.assertEqual(cfg.llm.keep_alive, '24h')
+            self.assertEqual(cfg.fuzzing.enabled, 'auto')
 
     def test_sampling_defaults(self):
         """SamplingConfig has sane defaults."""
@@ -100,6 +115,8 @@ class TestSchema(unittest.TestCase):
         expected = {
             'files', 'functions', 'call_edges', 'function_groups',
             'sast_findings', 'llm_findings', 'scan_checkpoints', 'scan_runs',
+            # added in schema v2
+            'fuzz_targets', 'fuzz_crashes', 'variant_tasks',
         }
         self.assertEqual(tables, expected)
 
@@ -524,6 +541,7 @@ class TestDBHelpers(unittest.TestCase):
     def test_open_db_memory(self):
         from scanner.db import open_db
         db = open_db(':memory:')
+        self.addCleanup(db.close)
         # Should have WAL mode (only works on file DBs, memory uses 'memory')
         mode = db.execute("PRAGMA journal_mode").fetchone()[0]
         self.assertIn(mode, ('wal', 'memory'))
@@ -531,6 +549,7 @@ class TestDBHelpers(unittest.TestCase):
     def test_init_database(self):
         from scanner.db import open_db, init_database
         db = open_db(':memory:')
+        self.addCleanup(db.close)
         schema_path = str(PROJECT_ROOT / 'sql' / 'schema.sql')
         init_database(db, schema_path)
         tables = {r[0] for r in db.execute(
