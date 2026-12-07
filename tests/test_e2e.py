@@ -319,6 +319,35 @@ class TestLLMOnlyScan(EndToEndCase):
         self.assertEqual(report["scan"]["functions_pending"], 0)
         self.entry_for(report["findings"], "vp_parse_name")
 
+    def test_a_lens_that_keeps_failing_leaves_the_scan_partial_until_resumed(self):
+        from tests.fake_llm import lens_of, user_of
+        inner = self.script
+        broken = {"on": True}
+
+        def garbage_for_one_lens(request):
+            # Every attempt at vp_parse_tag's memory_safety lens, the
+            # retry ladder's trimmed "minimal" prompt included (identified
+            # by the function's definition in the code shown).
+            user = user_of(request).split("## Function Body", 1)[-1]
+            if broken["on"] and call_kind(request) == "analysis" \
+                    and "int vp_parse_tag(" in user.split("\n## ", 1)[0] \
+                    and lens_of(request) != "input_validation":
+                return "I would rather not answer in JSON."
+            return inner(request)
+
+        self.server.script = garbage_for_one_lens
+        self.assertEqual(self.scan(self.make_config(), no_fuzz=True), 0)
+        report = self.report()
+        self.assertEqual(report["scan"]["run_status"], "partial")
+        self.assertEqual(report["scan"]["functions_failed"], 1)
+
+        broken["on"] = False
+        self.assertEqual(self.scan(self.make_config(), no_fuzz=True, resume=True), 0)
+        report = self.report()
+        self.assertEqual(report["scan"]["run_status"], "complete")
+        self.assertEqual(report["scan"]["functions_failed"], 0)
+        self.entry_for(report["findings"], "vp_parse_tag")
+
     def test_model_outage_keeps_results_and_resume_completes(self):
         """The endpoint dies mid-scan: exit 7, interim report, clean resume."""
         calls = {"n": 0}

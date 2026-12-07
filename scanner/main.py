@@ -851,14 +851,23 @@ async def run_scan(
         console.rule("[bold]Phase D: Generate reports")
         status.update(phase='D')
 
-        pending = db.execute(
-            "SELECT COUNT(*) FROM functions f JOIN files fi ON f.file_id = fi.id "
-            "WHERE f.scan_status = 'pending' AND fi.is_generated = 0 AND fi.is_test = 0 "
+        pending, failed = db.execute(
+            "SELECT COALESCE(SUM(f.scan_status = 'pending'), 0), "
+            "COALESCE(SUM(f.scan_status = 'error'), 0) "
+            "FROM functions f JOIN files fi ON f.file_id = fi.id "
+            "WHERE fi.is_generated = 0 AND fi.is_test = 0 "
             "AND f.token_count >= ?", (config.filtering.min_function_tokens,)
-        ).fetchone()[0]
-        complete = not (analysis_wanted and pending)
+        ).fetchone()
+        # A function whose model calls failed has not been analysed
+        # either: the run is not complete until --resume has retried it.
+        complete = not (analysis_wanted and (pending or failed))
+        problems = []
+        if pending:
+            problems.append(f"{pending} functions not analysed (time budget)")
+        if failed:
+            problems.append(f"{failed} functions whose model calls failed")
         end_run('complete' if complete else 'partial',
-                "" if complete else f"{pending} functions not analysed (time budget)")
+                "" if complete else "; ".join(problems))
 
         report_stats: dict = {}
         if should_run_pass(8) and config.passes.reporting:
@@ -868,12 +877,16 @@ async def run_scan(
 
         elapsed = time.time() - start_time
         console.rule("[bold green]Scan complete" if complete
-                     else "[bold yellow]Scan stopped at the time budget")
+                     else "[bold yellow]Scan incomplete")
         console.print(f"Total time: [yellow]{elapsed/3600:.2f} hours")
-        if not complete:
+        if pending:
             console.print(
-                f"[yellow]{pending} lower-priority functions were not analysed. "
-                f"Rerun with --resume to continue.")
+                f"[yellow]{pending} lower-priority functions were not analysed "
+                f"(time budget). Rerun with --resume to continue.")
+        if failed:
+            console.print(
+                f"[yellow]{failed} functions were not fully analysed because "
+                f"model calls failed. Rerun with --resume to retry them.")
         _final_summary(report_stats, config)
         status.update(
             phase='done', elapsed_hours=elapsed / 3600,
