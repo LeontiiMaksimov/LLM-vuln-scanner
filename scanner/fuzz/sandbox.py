@@ -60,6 +60,23 @@ TRAMPOLINE = str(Path(__file__).with_name("_trampoline.py"))
 _LIVE_GROUPS: set[int] = set()
 
 
+def _tasks_of(uid: int) -> int:
+    """Processes and threads of `uid` on the host: what RLIMIT_NPROC counts."""
+    count = 0
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return 0
+    for pid in pids:
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            count += len(os.listdir(f"/proc/{pid}/task"))
+        except OSError:
+            continue
+    return count
+
+
 def kill_all_children() -> None:
     """SIGKILL every process group the sandbox started that is still live."""
     for pid in list(_LIVE_GROUPS):
@@ -97,6 +114,8 @@ class Sandbox:
     warnings: list[str] = field(default_factory=list)
     # Set when sandboxing requirements cannot be met; fuzzing is then off.
     unusable_reason: str = ""
+    # (time, count) of the last _tasks_of() for the job user.
+    _task_count: tuple[float, int] = (0.0, 0)
 
     # ── Construction ─────────────────────────────────────────
 
@@ -222,7 +241,7 @@ class Sandbox:
         trampoline = [
             sys.executable, "-I", TRAMPOLINE,
             "--file-size-mb", str(self.config.max_file_size_mb),
-            "--processes", str(self.config.max_processes),
+            "--processes", str(self.process_limit()),
             "--cwd", cwd,
         ]
         if cpu_seconds:
@@ -248,6 +267,26 @@ class Sandbox:
             flags = ["-n"] if os.geteuid() == 0 else ["-r", "-n"]
             return ["unshare", *flags, "--", *trampoline]
         return trampoline
+
+    def process_limit(self) -> int:
+        """
+        RLIMIT_NPROC for a job. The kernel counts every process and
+        thread of the user, not just this job's, so max_processes is
+        applied as a budget on top of what the user already runs: a
+        scanner run as an ordinary desktop user (browser, IDE: thousands
+        of threads) would otherwise leave fuzzers unable to fork at all.
+        Counted here, on the host: inside bubblewrap's PID namespace the
+        user's other processes are invisible but still count.
+        """
+        if self.config.max_processes <= 0:
+            return 0
+        uid = self.drop_uid if self.drop_uid is not None else os.getuid()
+        checked, count = self._task_count
+        now = time.monotonic()
+        if now - checked > 10:
+            count = _tasks_of(uid)
+            self._task_count = (now, count)
+        return count + self.config.max_processes
 
     def environment(self, cwd: str, extra: Optional[dict] = None) -> dict:
         """A minimal environment: nothing sensitive is inherited."""

@@ -1353,9 +1353,56 @@ class TestSandbox(unittest.TestCase):
 
     def test_timeout_kills_the_whole_process_group(self):
         result = self.run_in_sandbox(
-            ["sh", "-c", "sleep 60 & sleep 60"], timeout=1)
+            ["sh", "-c", "sleep 6173 & sleep 6174"], timeout=1)
         self.assertTrue(result.timed_out)
         self.assertLess(result.duration, 15)
+        # The backgrounded child is gone too, not just the shell (SIGKILL
+        # to a PID namespace completes asynchronously: allow a moment).
+        import time
+
+        def survivors():
+            found = []
+            for pid in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        if b"6173" in f.read():
+                            found.append(pid)
+                except OSError:
+                    pass
+            return found
+        deadline = time.monotonic() + 5
+        while survivors() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(survivors(), [])
+
+    def test_process_limit_is_a_budget_not_a_cap_on_the_whole_user(self):
+        """RLIMIT_NPROC counts all of a user's tasks: the configured limit
+        must not stop a job from forking just because the user already
+        runs many processes (a desktop session, other fuzz jobs)."""
+        import subprocess
+        sleepers = []
+        if self.sandbox.drop_uid is not None:
+            # Give the sandbox user some processes of its own first.
+            for _ in range(4):
+                sleepers.append(subprocess.Popen(
+                    ["setpriv", f"--reuid={self.sandbox.drop_uid}",
+                     f"--regid={self.sandbox.drop_gid}", "--clear-groups",
+                     "sleep", "30"]))
+            import time
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not all(
+                    os.stat(f"/proc/{p.pid}").st_uid == self.sandbox.drop_uid
+                    for p in sleepers):
+                time.sleep(0.05)
+        try:
+            self.sandbox.config.max_processes = 3
+            result = self.run_in_sandbox(
+                ["sh", "-c", "(true) & wait; echo forked-ok"])
+        finally:
+            for p in sleepers:
+                p.kill()
+                p.wait()
+        self.assertIn("forked-ok", result.output)
 
     def test_file_size_limit(self):
         self.run_in_sandbox(
