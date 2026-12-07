@@ -157,6 +157,31 @@ class TestConfigCompatibility(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_config(self.write({"target": {"repo_root": "/tmp"},
                                     "fuzzing": {"enabled": "sometimes"}}))
+        # Wrong types and impossible values name the key, up front.
+        for section, values, key in (
+                ("fuzzing", {"slice_seconds": "600"}, "fuzzing.slice_seconds"),
+                ("fuzzing", {"slice_seconds": 0}, "fuzzing.slice_seconds"),
+                ("fuzzing", {"repro_runs": 0}, "fuzzing.repro_runs"),
+                ("fuzzing", {"build": {"cflags": "-O2"}}, "fuzzing.build.cflags"),
+                ("fuzzing", {"scratch_dir": None}, "fuzzing.scratch_dir"),
+                ("fuzzing", {"detect_leaks": "yes please"}, "fuzzing.detect_leaks"),
+                ("llm", {"retry_backoff_seconds": []}, "llm.retry_backoff_seconds"),
+                ("llm", {"max_concurrent_requests": 0}, "llm.max_concurrent_requests"),
+                ("llm", {"sampling": {"judge": {"temperature": "low"}}},
+                 "llm.sampling.judge.temperature")):
+            with self.subTest(key=key, values=values):
+                with self.assertRaises(ValueError) as caught:
+                    load_config(self.write({"target": {"repo_root": "/tmp"},
+                                            section: values}))
+                self.assertIn(key, str(caught.exception))
+        # Harmless spellings still load.
+        cfg = load_config(self.write({
+            "target": {"repo_root": "/tmp"},
+            "llm": {"json_mode": True, "keep_alive": 300,
+                    "retry_backoff_seconds": [0.5, 2]},
+            "fuzzing": {"slice_seconds": 600.0}}))
+        self.assertEqual(cfg.llm.json_mode, "on")
+        self.assertEqual(cfg.fuzzing.slice_seconds, 600)
 
     def test_unknown_keys_warn_instead_of_vanishing(self):
         from scanner.config import load_config

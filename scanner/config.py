@@ -167,6 +167,13 @@ class LLMConfig:
                     f"Unknown llm.roles entry {role!r}. "
                     f"Valid roles: {LLM_ROLES}"
                 )
+        if not self.retry_backoff_seconds:
+            raise ValueError("llm.retry_backoff_seconds must list at least one "
+                             "pause, e.g. [2, 5, 15]")
+        if self.max_concurrent_requests < 1:
+            raise ValueError("llm.max_concurrent_requests must be at least 1")
+        if self.request_timeout_seconds <= 0:
+            raise ValueError("llm.request_timeout_seconds must be positive")
 
     def get_sampling(self, pass_kind: str) -> SamplingConfig:
         """Get sampling params for a given pass type, with sane defaults."""
@@ -514,6 +521,21 @@ class FuzzingConfig:
                     f"fuzzing.enabled must be true, false or auto, "
                     f"got {self.enabled!r}"
                 )
+        elif not isinstance(self.enabled, bool):
+            raise ValueError(
+                f"fuzzing.enabled must be true, false or auto, got {self.enabled!r}")
+        # libFuzzer reads -max_total_time=0 as "no limit", and a zero
+        # timeout or repro count makes no sense either.
+        for name in ("slice_seconds", "max_seconds_per_target",
+                     "input_timeout_seconds", "repro_runs"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"fuzzing.{name} must be at least 1, "
+                                 f"got {getattr(self, name)!r}")
+        for name in ("workers", "plateau_seconds", "minimize_seconds",
+                     "max_input_len", "max_generated_targets",
+                     "max_hypothesis_targets"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"fuzzing.{name} must not be negative")
 
     @property
     def effective_workers(self) -> int:
@@ -613,12 +635,71 @@ def _build_dataclass(cls, data: Optional[dict], path: str = ""):
             kwargs[name] = target()
             continue
 
-        kwargs[name] = value
+        kwargs[name] = _check_value(field_type, value, child_path)
 
     try:
         return cls(**kwargs)
     except TypeError as e:
         raise ValueError(f"Invalid config section '{path}': {e}") from e
+
+
+_TYPE_NAMES = {bool: "true or false", int: "a whole number", float: "a number",
+               str: "a string", list: "a list", dict: "a mapping"}
+
+
+def _check_value(field_type, value, path: str):
+    """
+    Check (and where harmless, convert) one configured value against its
+    field's type, so that `slice_seconds: "600"` or `cflags: -O2` fails
+    here with the key's name instead of as a TypeError deep in a scan.
+    Unions other than Optional[X] are left to __post_init__.
+    """
+    origin = typing.get_origin(field_type)
+    if origin is Union:
+        args = [a for a in typing.get_args(field_type) if a is not type(None)]
+        if value is None and len(args) < len(typing.get_args(field_type)):
+            return None
+        if len(args) != 1:
+            return value
+        return _check_value(args[0], value, path)
+    if origin in (list, dict) or field_type in (list, dict):
+        container = origin or field_type
+        if not isinstance(value, container):
+            raise ValueError(
+                f"Config key '{path}' must be {_TYPE_NAMES[container]}, "
+                f"got {value!r}")
+        if container is list:
+            args = typing.get_args(field_type)
+            if args and args[0] is str:
+                return [_check_value(str, item, f"{path}[{i}]")
+                        for i, item in enumerate(value)]
+            if args and args[0] in (int, float):
+                for i, item in enumerate(value):
+                    _check_value(float, item, f"{path}[{i}]")
+        return value
+    if field_type is bool:
+        if not isinstance(value, bool):
+            raise ValueError(f"Config key '{path}' must be true or false, got {value!r}")
+        return value
+    if field_type is int:
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"Config key '{path}' must be a whole number, got {value!r}")
+        return value
+    if field_type is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Config key '{path}' must be a number, got {value!r}")
+        return float(value)
+    if field_type is str:
+        # Scalars pass unchanged: YAML turns `json_mode: on` into True and
+        # `keep_alive: 300` into an int, and the owning class (or Ollama)
+        # knows what to do with those. A missing or structured value is
+        # never meant.
+        if value is None or isinstance(value, (list, dict)):
+            raise ValueError(f"Config key '{path}' must be a string, got {value!r}")
+        return value
+    return value
 
 
 def _dataclass_in(tp) -> Optional[type]:
