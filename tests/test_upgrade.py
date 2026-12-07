@@ -2138,6 +2138,45 @@ class TestHarnessHelpers(unittest.TestCase):
             ["src/vp_parse.c", outside, "../vulnparse/src/vp_util.c", "../../../etc/hostname"]))
         self.assertEqual(compiled, ["src/vp_parse.c", "../vulnparse/src/vp_util.c"])
 
+    def test_closure_resolves_cpp_symbols_in_their_own_scope(self):
+        """i2pd: thirty i18n/*.cpp files define GetLocale() (one per
+        namespace) and many classes have a Send(); the linker names the
+        scope, and the file defining that scope is the one to add."""
+        from scanner.config import FilteringConfig, FuzzingConfig, FuzzSandboxConfig
+        from scanner.extractor import run_extraction
+        from scanner.fuzz.build import Builder
+        from scanner.fuzz.sandbox import Sandbox
+        from scanner.inventory import run_inventory
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo, True)
+        files = {
+            "i18n/Afrikaans.cpp": "namespace i2p { namespace i18n { namespace afrikaans {\n"
+                                  "int GetLocale() { return 1; }\n} } }\n",
+            "i18n/Turkmen.cpp": "namespace i2p { namespace i18n { namespace turkmen {\n"
+                                "int GetLocale() { return 2; }\n} } }\n",
+            "client/Tunnel.cpp": "#include \"Tunnel.h\"\n"
+                                 "int Tunnel::Send(const char *b, int n) { return n; }\n",
+            "core/Streaming.cpp": "#include \"Streaming.h\"\nnamespace i2p { namespace stream {\n"
+                                  "int Stream::Send(const unsigned char *b, unsigned long n)\n"
+                                  "{ return (int)n; }\n} }\n",
+        }
+        for name, text in files.items():
+            os.makedirs(os.path.join(repo, os.path.dirname(name)), exist_ok=True)
+            with open(os.path.join(repo, name), "w") as f:
+                f.write(text)
+        db = make_db()
+        run_inventory(repo, db, FilteringConfig(), ["c", "cpp"])
+        run_extraction(repo, db, parallel=1)
+        builder = Builder(FuzzingConfig(), Sandbox(FuzzSandboxConfig()), repo, db)
+        have = ["client/Other.cpp"]
+        self.assertEqual(builder._source_defining(
+            "i2p::i18n::turkmen::GetLocale()", have, set()), "i18n/Turkmen.cpp")
+        self.assertEqual(builder._source_defining(
+            "i2p::stream::Stream::Send(unsigned char const*, unsigned long)",
+            have, set()), "core/Streaming.cpp")
+        # Unqualified C symbols resolve as before.
+        self.assertIsNotNone(builder._source_defining("GetLocale", have, set()))
+
     def test_existing_harness_and_its_corpus_are_discovered(self):
         from scanner.fuzz.harness import discover_existing_harnesses, find_repo_samples
         found = discover_existing_harnesses(str(FIXTURE))

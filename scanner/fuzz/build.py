@@ -667,19 +667,32 @@ class Builder:
             return None
         rows = self.db.execute(
             """
-            SELECT fi.path FROM functions f JOIN files fi ON f.file_id = fi.id
+            SELECT fi.path, f.name FROM functions f JOIN files fi ON f.file_id = fi.id
             WHERE (f.name = ? OR substr(f.name, -length(?) - 2) = '::' || ?)
               AND fi.language IN ('c', 'cpp')
               AND fi.is_test = 0 AND fi.is_generated = 0
             """,
             (name, name, name),
         ).fetchall()
-        candidates = [
-            r[0] for r in rows
+        rows = [
+            r for r in rows
             if r[0].lower().endswith(SOURCE_EXTENSIONS)
-            and r[0] not in textual
+            and r[0] not in textual and r[0] not in have
             and os.path.isfile(os.path.join(self.source_root, r[0]))
         ]
+        # C++: "i2p::stream::Stream::Send(...)" names its class or
+        # namespace. With a bare-name match, i2pd's Send resolved to
+        # whichever of 18 Send methods sat nearest, and each of its 30
+        # i18n/*.cpp GetLocale() files was as good as any other: the
+        # closure pulled in unrelated files (and their dependencies)
+        # until it ran out of rounds. Definitions in that scope win.
+        scope = self._symbol_scope(symbol)
+        if scope:
+            scored = [(self._scope_score(path, defined, scope), path)
+                      for path, defined in rows]
+            best = max((score for score, _ in scored), default=0)
+            rows = [(path, None) for score, path in scored if score == best]
+        candidates = list(dict.fromkeys(r[0] for r in rows))
         if not candidates:
             # Not a function: a global variable (openssh-portable's
             # sshkey_*_impl tables, a C++ static member).
@@ -703,6 +716,35 @@ class Builder:
                        if directory and a else 0 for a in anchors)
 
         return max(sorted(candidates), key=closeness)
+
+    @staticmethod
+    def _symbol_scope(symbol: str) -> str:
+        """The innermost class or namespace of a demangled C++ symbol."""
+        qualified = re.sub(r'\(.*$', '', symbol).strip()
+        # Template arguments may contain "::" themselves.
+        while re.search(r'<[^<>]*>', qualified):
+            qualified = re.sub(r'<[^<>]*>', '', qualified)
+        parts = [p.strip() for p in qualified.split('::')]
+        if len(parts) < 2 or not re.fullmatch(r'[A-Za-z_]\w*', parts[-2]):
+            return ""
+        return parts[-2]
+
+    def _scope_score(self, path: str, defined: str, scope: str) -> int:
+        """2: defined as scope::name; 1: the file opens that namespace or
+        class; 0: neither."""
+        if defined.split('::')[-2:-1] == [scope]:
+            return 2
+        text = self._source_text(path)
+        return 1 if re.search(
+            rf'\b(?:namespace|class|struct)\s+{re.escape(scope)}\b', text) else 0
+
+    def _source_text(self, path: str) -> str:
+        try:
+            with open(os.path.join(self.source_root, path), 'r',
+                      encoding='utf-8', errors='replace') as f:
+                return f.read()
+        except OSError:
+            return ""
 
     def _files_defining(self, symbol: str) -> set[str]:
         """Project sources that define function `symbol` (bare name)."""
