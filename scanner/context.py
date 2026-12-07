@@ -182,13 +182,16 @@ class ContextBuilder:
         text = self._read(path)
         if not text:
             return 0
-        if estimate_tokens(text) <= allowance:
+        # The target's own body is shown separately, in full: in the
+        # file it would only be paid for twice.
+        whole = _elide_lines(text, start, end, TARGET_MARKER)
+        if estimate_tokens(whole) <= allowance:
             ctx.file_kind = "full file"
-            ctx.file_text = text
-            return estimate_tokens(text)
+            ctx.file_text = whole
+            return estimate_tokens(whole)
         skeleton = self._skeleton(text, file_id, start, end)
         if estimate_tokens(skeleton) > allowance:
-            skeleton = _truncate(skeleton, allowance)
+            skeleton = _truncate_around(skeleton, allowance, TARGET_MARKER)
         ctx.file_kind = "file skeleton"
         ctx.file_text = skeleton
         return estimate_tokens(skeleton)
@@ -212,20 +215,10 @@ class ContextBuilder:
             if start < cursor:
                 continue   # nested inside a function already handled
             out.extend(lines[cursor - 1:start - 1])
-            body = lines[start - 1:end]
-            # Keep the signature: up to the line that opens the body.
-            head_len = 1
-            for i, ln in enumerate(body[:6]):
-                if '{' in ln or ln.rstrip().endswith(':'):
-                    head_len = i + 1
-                    break
-            elided = len(body) - head_len
-            out.extend(body[:head_len])
-            if elided > 0:
-                marker = "TARGET FUNCTION, shown in full below" \
-                    if (start, end) == (target_start, target_end) \
-                    else f"{elided} lines elided"
-                out.append(f"    /* ... {name}: {marker} ... */")
+            target = (start, end) == (target_start, target_end)
+            out.extend(_elided_body(
+                lines[start - 1:end], name,
+                TARGET_MARKER if target else None))
             cursor = end + 1
         out.extend(lines[cursor - 1:])
         return '\n'.join(out)
@@ -335,6 +328,78 @@ class ContextBuilder:
                 title=f"{name}() - {path}:{start}-{end}", code=body, note=note))
             used += estimate_tokens(body)
         return used
+
+
+TARGET_MARKER = "TARGET FUNCTION, shown in full below"
+
+
+def _elided_body(body: list[str], name: str, marker: Optional[str]) -> list[str]:
+    """A function's lines with everything after its signature elided."""
+    head_len = 1
+    for i, ln in enumerate(body[:6]):
+        if '{' in ln or ln.rstrip().endswith(':'):
+            head_len = i + 1
+            break
+    elided = len(body) - head_len
+    if elided <= 0:
+        return body
+    note = marker or f"{elided} lines elided"
+    return body[:head_len] + [f"    /* ... {name}: {note} ... */"]
+
+
+def _elide_lines(text: str, start: int, end: int, marker: str) -> str:
+    """`text` with the body of the function on lines start-end elided."""
+    lines = text.split('\n')
+    if not (1 <= start <= end <= len(lines)):
+        return text
+    return '\n'.join(lines[:start - 1]
+                     + _elided_body(lines[start - 1:end], "", marker)
+                     + lines[end:])
+
+
+def _truncate_around(text: str, max_tokens: int, marker: str) -> str:
+    """
+    Cut `text` to `max_tokens`, keeping the top of the file (includes,
+    types, macros) and the region around the line containing `marker`
+    (the target's neighbours: its static tables, the helpers next to
+    it). Plain truncation kept only the top, which in a large file
+    never reaches the target.
+    """
+    limit = max(0, max_tokens * 4 - 120)
+    if len(text) <= limit:
+        return text
+    lines = text.split('\n')
+    hit = next((i for i, ln in enumerate(lines) if marker in ln), None)
+    if hit is None or sum(len(ln) + 1 for ln in lines[:hit + 1]) <= limit:
+        return _truncate(text, max_tokens)
+    head: list[str] = []
+    size = 0
+    for ln in lines:
+        if size + len(ln) + 1 > limit * 0.4:
+            break
+        head.append(ln)
+        size += len(ln) + 1
+    lo = hi = hit
+    size += len(lines[hit]) + 1
+    while size < limit and (lo > len(head) or hi < len(lines) - 1):
+        grew = False
+        if lo > len(head) and size + len(lines[lo - 1]) + 1 <= limit:
+            lo -= 1
+            size += len(lines[lo]) + 1
+            grew = True
+        if hi < len(lines) - 1 and size + len(lines[hi + 1]) + 1 <= limit:
+            hi += 1
+            size += len(lines[hi]) + 1
+            grew = True
+        if not grew:
+            break
+    parts = head
+    if lo > len(head):
+        parts = parts + [f"/* ... {lo - len(head)} lines omitted ... */"]
+    parts = parts + lines[lo:hi + 1]
+    if hi < len(lines) - 1:
+        parts.append("/* ... truncated ... */")
+    return '\n'.join(parts)
 
 
 def _truncate(text: str, max_tokens: int) -> str:

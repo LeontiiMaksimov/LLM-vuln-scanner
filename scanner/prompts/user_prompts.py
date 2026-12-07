@@ -30,9 +30,10 @@ def render_context(context: Optional["FunctionContext"], language: str = "") -> 
     ]
     if context.file_text:
         detail = (
-            "the complete file" if context.file_kind == "full file" else
-            "declarations, types, macros and globals; other function "
-            "bodies are elided"
+            "the complete file; the target's body is shown below"
+            if context.file_kind == "full file" else
+            "declarations, types, macros and globals; function bodies "
+            "are elided"
         )
         parts.append(
             f"\n### The file containing the target ({detail})\n"

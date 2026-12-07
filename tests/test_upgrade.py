@@ -1370,6 +1370,35 @@ class TestContextBuilder(unittest.TestCase):
         self.assertLessEqual(estimate_tokens(ctx.all_text()), 4000)
 
 
+    def test_a_skeleton_too_large_keeps_the_region_around_the_target(self):
+        # 400 small functions: even their signatures exceed the budget.
+        # Cutting from the top lost the static table next to the target.
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo, True)
+        filler = "\n".join(f"static int filler_{i}(int a)\n{{\n    return a + {i};\n}}\n"
+                           for i in range(400))
+        with open(os.path.join(repo, "big.c"), "w") as f:
+            f.write("#define LIMIT 16\n" + filler +
+                    "\nstatic const int lengths[4] = { 4, 8, 16, 32 };\n"
+                    "int target(char *d, const char *s, int k)\n{\n"
+                    "    memcpy(d, s, lengths[k]);\n    return 0;\n}\n")
+        db = make_db()
+        G = load_fixture_db(db, repo)
+        from scanner.context import ContextBuilder, estimate_tokens
+        ctx = ContextBuilder(db, G, repo).for_function(function_id(db, "target"), 3000)
+        self.assertEqual(ctx.file_kind, "file skeleton")
+        self.assertIn("#define LIMIT 16", ctx.file_text)
+        self.assertIn("static const int lengths[4]", ctx.file_text)
+        self.assertIn("TARGET FUNCTION, shown in full below", ctx.file_text)
+        self.assertLessEqual(estimate_tokens(ctx.all_text()), 3000)
+
+    def test_full_file_does_not_repeat_the_target_body(self):
+        ctx = self.build("vp_parse_name", 12000)
+        self.assertEqual(ctx.file_kind, "full file")
+        self.assertIn("TARGET FUNCTION, shown in full below", ctx.file_text)
+        from scanner.context import TARGET_MARKER  # noqa: F401  (exported)
+
+
 class TestAnalysisFailures(unittest.TestCase):
     """What the analysis queue records when model calls go wrong."""
 

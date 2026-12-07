@@ -262,10 +262,12 @@ about string helpers, and never reaches the end of a large codebase.
 
 ### Context
 
-`context.py` assembles what goes around the function: type and macro
-definitions it uses, a skeleton of its file, local headers, bodies of
-its callers and callees, and SAST hits, within a budget derived from the
-model's context window. Most real findings and most false positives
+`context.py` assembles what goes around the function: its file (whole
+if it fits, else a skeleton with function bodies elided; the target's
+own body is never repeated there, and a skeleton still too large keeps
+the top of the file and the region around the target), local headers,
+bodies of its callers and callees, and SAST hits, within a budget
+derived from the model's context window. Most real findings and most false positives
 turn on something outside the function: whether the caller checked the
 length, how big the buffer really is.
 
