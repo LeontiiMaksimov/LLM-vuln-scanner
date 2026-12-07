@@ -847,6 +847,23 @@ class LLMClient:
 
     @staticmethod
     def _extract_json(text: str) -> Optional[dict]:
+        """
+        The JSON object in a model reply, or None. Always a dict: callers
+        do result.get(...), so a reply that parses as a list, a string or
+        a number is not an answer (a bare list of finding objects is
+        taken as the findings list it evidently is).
+        """
+        parsed = LLMClient._extract_json_value(text)
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, list) and parsed and all(isinstance(x, dict) for x in parsed):
+            return {"findings": parsed}
+        if isinstance(parsed, list) and not parsed:
+            return {"findings": []}
+        return None
+
+    @staticmethod
+    def _extract_json_value(text: str):
         if not text:
             return None
 

@@ -339,6 +339,28 @@ class TestLLMClient(unittest.TestCase):
             self.assertFalse(call_failed(result))
             self.assertEqual(result["findings"], [])
 
+    def test_json_that_is_not_an_object_is_never_returned(self):
+        """Callers do result.get(...): a list or a bare string must not
+        come back as the parsed answer."""
+        from scanner.llm_client import LLMClient, call_failed
+        extract = LLMClient._extract_json
+        self.assertEqual(extract('[{"cwe_id": "CWE-1"}]'), {"findings": [{"cwe_id": "CWE-1"}]})
+        self.assertEqual(extract("[]"), {"findings": []})
+        for text in ('"no findings"', "42", "null", "[1, 2]"):
+            self.assertIsNone(extract(text), text)
+        replies = iter(['"none"', '{"verdict": "CONFIRMED"}'])
+        with FakeLLMServer(lambda r: next(replies)) as server:
+            result = self.analyze(self.client(server))
+            self.assertFalse(call_failed(result))
+            self.assertEqual(result["verdict"], "CONFIRMED")
+
+    def test_malformed_server_responses_are_errors_not_crashes(self):
+        from scanner.llm_backends import BackendError, OpenAICompatBackend
+        for data in ({"choices": "x"}, {"choices": [None]},
+                     {"choices": [{"message": "text"}]}):
+            with self.assertRaises(BackendError):
+                OpenAICompatBackend._parse_chat_response(data)
+
     def test_total_failure_is_flagged_not_reported_as_clean(self):
         from scanner.llm_client import call_failed
         with FakeLLMServer(lambda r: "never json") as server:

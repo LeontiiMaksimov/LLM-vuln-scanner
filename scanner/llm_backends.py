@@ -320,11 +320,18 @@ class OpenAICompatBackend(LLMBackend):
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
             raise BackendUnavailable(f"Cannot reach {url}: {e}") from e
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError as e:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
             raise BackendError(
                 f"{method} {url} returned non-JSON: {raw[:200]!r}"
             ) from e
+        if isinstance(data, list) and url.endswith("/models"):
+            # Some servers list their models as a bare array.
+            data = {"data": data}
+        if not isinstance(data, dict):
+            raise BackendError(
+                f"{method} {url} returned JSON that is not an object: {raw[:200]!r}")
+        return data
 
     # ── Chat ─────────────────────────────────────────────────
 
@@ -398,8 +405,12 @@ class OpenAICompatBackend(LLMBackend):
         if not choices:
             err = data.get("error")
             raise BackendError(f"Response has no choices: {str(err or data)[:300]}")
-        choice = choices[0]
+        choice = choices[0] if isinstance(choices, list) else None
+        if not isinstance(choice, dict):
+            raise BackendError(f"Malformed choices in response: {str(choices)[:300]}")
         message = choice.get("message") or {}
+        if not isinstance(message, dict):
+            raise BackendError(f"Malformed message in response: {str(message)[:300]}")
         content = message.get("content")
         if isinstance(content, list):
             # Content-parts form: [{"type": "text", "text": "..."}]
@@ -428,6 +439,8 @@ class OpenAICompatBackend(LLMBackend):
         entries = data.get("data")
         if entries is None:
             entries = data.get("models") or []
+        if not isinstance(entries, list):
+            return []
         return [e for e in entries if isinstance(e, dict)]
 
     def list_models(self) -> list[str]:
