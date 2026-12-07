@@ -6,7 +6,8 @@
 # wherever the source tree lives. Override with environment variables:
 #   PROJECT_ROOT  - project root (default: parent dir of this script)
 #   VENV          - venv path    (default: $PROJECT_ROOT/venv)
-#   CONFIG        - config file  (default: $PROJECT_ROOT/config.yaml)
+#   CONFIG        - config file  (default: $PROJECT_ROOT/config.yaml;
+#                   when it does not exist, built-in defaults are used)
 #
 # Usage:
 #   ./scripts/run-scan.sh /path/to/codebase [scanner options]
@@ -84,10 +85,16 @@ for arg in "$@"; do
     esac
 done
 
-if [[ $CONFIG_GIVEN -eq 0 && ! -f "$CONFIG" ]]; then
-    echo "ERROR: Config file not found: $CONFIG"
-    echo "Copy and customise: cp $PROJECT_ROOT/config.example.yaml $CONFIG"
-    exit 4
+CONFIG_ARGS=()
+if [[ $CONFIG_GIVEN -eq 0 ]]; then
+    if [[ -f "$CONFIG" ]]; then
+        CONFIG_ARGS=(--config "$CONFIG")
+    else
+        echo "Note: no $CONFIG - using built-in defaults (Strata at"
+        echo "  http://127.0.0.1:8080/v1 unless --backend/--base-url say otherwise;"
+        echo "  output in ./scan-out unless --workdir says otherwise)."
+        echo "  For every option: cp $PROJECT_ROOT/config.example.yaml $CONFIG"
+    fi
 fi
 
 # ─── Pre-scan disk space check ───────────────────────────────
@@ -111,6 +118,6 @@ SCANNER_RESUME_COMMAND="$(printf '%q ' "$0" "$TARGET" "$@")"
 export SCANNER_RESUME_COMMAND
 
 exec "$VENV/bin/python" -m scanner.main \
-    --config "$CONFIG" \
+    "${CONFIG_ARGS[@]}" \
     --target "$TARGET" \
     "$@"

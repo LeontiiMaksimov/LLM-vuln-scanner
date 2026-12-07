@@ -919,13 +919,15 @@ def build_html(entries: list[dict], overview: dict, discarded: list[dict],
             number += 1
             sections.append(_render_finding_html(f, number))
             severity = _severity(f)
-            summary = ((f.get('crash') or {}).get('summary') or f.get('description') or '')
+            crash = f.get('crash') or {}
+            summary = crash.get('summary') or f.get('description') or ''
+            line = crash.get('top_line') or f.get('start_line') or ''
             index_rows.append(
                 f'<tr class="idx" data-severity="{severity}" data-tier="{tier}">'
                 f'<td><a href="#F{number}">#{number}</a></td>'
                 f'<td>{e(TIER_SHORT.get(tier, tier))}</td><td>{e(severity)}</td>'
                 f'<td>{e(f.get("cwe") or "")}</td>'
-                f'<td>{e(f.get("file_path") or "")}:{e(f.get("start_line") or "")}</td>'
+                f'<td>{e(f.get("file_path") or "")}:{e(line)}</td>'
                 f'<td><code>{e(f.get("function_name") or "")}</code></td>'
                 f'<td>{e(summary[:140])}</td></tr>')
     if not entries:

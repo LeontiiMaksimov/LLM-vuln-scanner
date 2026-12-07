@@ -637,6 +637,58 @@ def _log_fuzz_state(caps: FuzzCapabilities, wanted: bool, why_not: str) -> None:
         logger.warning("Fuzzing: %s", warning)
 
 
+def _human_duration(seconds: float) -> str:
+    if seconds < 120:
+        return f"{seconds:.0f} s"
+    if seconds < 7200:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def _dry_run_summary(db: sqlite3.Connection, config: Config) -> None:
+    """What a real scan of this tree would work on, best target first."""
+    from scanner.fuzz.harness import discover_existing_harnesses
+    min_tokens = config.filtering.min_function_tokens
+    languages = db.execute(
+        "SELECT language, COUNT(*), SUM(loc) FROM files WHERE is_generated = 0 "
+        "AND is_test = 0 GROUP BY language ORDER BY 2 DESC").fetchall()
+    skipped = db.execute(
+        "SELECT COALESCE(SUM(is_test), 0), COALESCE(SUM(is_generated), 0) FROM files").fetchone()
+    eligible = db.execute(
+        "SELECT COUNT(*) FROM functions f JOIN files fi ON f.file_id = fi.id "
+        "WHERE fi.is_generated = 0 AND fi.is_test = 0 AND f.token_count >= ?",
+        (min_tokens,)).fetchone()[0]
+    groups = db.execute("SELECT COUNT(*) FROM function_groups").fetchone()[0]
+    top = db.execute(
+        "SELECT f.name, fi.path, f.start_line, f.priority FROM functions f "
+        "JOIN files fi ON f.file_id = fi.id WHERE fi.is_generated = 0 "
+        "AND fi.is_test = 0 AND f.token_count >= ? "
+        "ORDER BY f.priority DESC LIMIT 15", (min_tokens,)).fetchall()
+    console.rule("[bold]Dry run: what a scan would cover")
+    console.print("Source:  " + ", ".join(
+        f"{lang} {n} files / {loc or 0:,} lines" for lang, n, loc in languages)
+        + (f"  (skipped: {skipped[0]} test, {skipped[1]} generated files)"
+           if any(skipped) else ""), highlight=False)
+    individual = config.passes.individual_analysis
+    console.print(
+        f"LLM lane: {eligible:,} functions (of >= {min_tokens} tokens) and "
+        f"{groups:,} call chains, up to {len(individual.lenses)} lenses each"
+        + (" (gated by relevance)" if individual.lens_gating else ""),
+        highlight=False)
+    harnesses = discover_existing_harnesses(config.target.repo_root)
+    console.print(
+        f"Fuzz lane: {len(harnesses)} fuzz harness(es) found in the repository"
+        + (": " + ", ".join(h.path for h in harnesses[:5])
+           + (" ..." if len(harnesses) > 5 else "") if harnesses else
+           " (the model will write some; fuzzing.build decides how they are built)"),
+        highlight=False)
+    if top:
+        console.print("Analysed first (highest priority):")
+        for name, path, line, priority in top:
+            console.print(f"  {priority:6.1f}  {name}  {path}:{line}",
+                          highlight=False, markup=False)
+
+
 def _final_summary(stats: dict) -> None:
     by_tier = stats.get('by_tier') or {}
     if not by_tier:
@@ -979,6 +1031,9 @@ async def run_scan(
         console.rule("[bold]Phase D: Generate reports")
         status.update(phase='D')
 
+        if dry_run:
+            _dry_run_summary(db, config)
+
         pending, failed = db.execute(
             "SELECT COALESCE(SUM(f.scan_status = 'pending'), 0), "
             "COALESCE(SUM(f.scan_status = 'error'), 0) "
@@ -1004,14 +1059,15 @@ async def run_scan(
             status.update(pass_8_stats=report_stats)
 
         elapsed = time.time() - start_time
-        console.rule("[bold green]Scan complete" if complete
+        console.rule("[bold green]Dry run complete" if dry_run
+                     else "[bold green]Scan complete" if complete
                      else "[bold yellow]Scan incomplete")
-        console.print(f"Total time: [yellow]{elapsed/3600:.2f} hours")
-        if pending:
+        console.print(f"Total time: [yellow]{_human_duration(elapsed)}")
+        if pending and analysis_wanted:
             console.print(
                 f"[yellow]{pending} lower-priority functions were not analysed "
                 f"(time budget). Rerun with --resume to continue.")
-        if failed:
+        if failed and analysis_wanted:
             console.print(
                 f"[yellow]{failed} functions were not fully analysed because "
                 f"model calls failed. Rerun with --resume to retry them.")
