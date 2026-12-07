@@ -695,5 +695,60 @@ class TestFuzzingScan(EndToEndCase):
             "failed")
 
 
+
+class TestInterruptDuringPhaseA(unittest.TestCase):
+    """Phase A is synchronous; a stop request must not wait for it."""
+
+    def test_sigterm_during_phase_a_stops_the_scan(self):
+        import signal
+        import time
+        base = tempfile.mkdtemp(prefix="vulnscan-phase-a-")
+        self.addCleanup(shutil.rmtree, base, True)
+        repo = os.path.join(base, "repo")
+        os.makedirs(repo)
+        # Big enough that Pass 3 (call graph) takes several seconds.
+        for i in range(800):
+            with open(os.path.join(repo, f"f{i}.c"), "w") as f:
+                for j in range(40):
+                    f.write(f"int fn_{i}_{j}(const char *b, int n) {{\n"
+                            f"  char t[16]; if (n > 0) memcpy(t, b, n);\n"
+                            f"  return fn_{i}_{(j + 1) % 40}(b, n - 1)"
+                            f" + fn_{(i + 1) % 800}_{j}(b, n - 2);\n}}\n")
+        config = os.path.join(base, "config.yaml")
+        with open(config, "w") as f:
+            yaml.safe_dump({
+                "target": {"repo_root": repo, "languages": ["c"]},
+                "sast": {"semgrep": {"enabled": False}, "cflow": {"enabled": False},
+                         "bandit": {"enabled": False}},
+                "output": {"live_report_interval_seconds": 0}}, f)
+        log_path = os.path.join(base, "scan.log")
+        with open(log_path, "wb") as log:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "scanner.main", "--config", config,
+                 "--workdir", os.path.join(base, "out"), "--dry-run"],
+                cwd=str(PROJECT_ROOT), stdout=log, stderr=subprocess.STDOUT,
+                env=dict(os.environ, COLUMNS="200"))
+        try:
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline and proc.poll() is None:
+                if "Pass 3: Call graph" in Path(log_path).read_text(errors="replace"):
+                    break
+                time.sleep(0.05)
+            self.assertIsNone(proc.poll(), "Phase A ended before the test could stop it")
+            sent = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            code = proc.wait(timeout=120)
+            elapsed = time.monotonic() - sent
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        log = Path(log_path).read_text(errors="replace")
+        self.assertEqual(code, 130, log[-2000:])
+        self.assertIn("Scan interrupted", log)
+        self.assertNotIn("Pass 3 done", log)
+        self.assertLess(elapsed, 5)
+
+
 if __name__ == "__main__":
     unittest.main()

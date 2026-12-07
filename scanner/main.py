@@ -254,6 +254,54 @@ class ReportDaemon(_Periodic):
         )
 
 
+# ─── Signals ─────────────────────────────────────────────────
+
+# Shared by the event-loop signal handler (main()) and the one used while
+# the loop is blocked (_interruptible_while_blocking).
+_SIGNALS = {"interrupted": False}
+
+
+class _interruptible_while_blocking:
+    """
+    Phase A is synchronous and can run for many minutes on a large tree.
+    While it runs the event loop does not, so the loop's SIGINT/SIGTERM
+    handler cannot run either: a Ctrl-C or a systemd stop was ignored
+    until Phase A finished. Inside this block a signal raises
+    KeyboardInterrupt instead (run_scan handles it as an interruption);
+    the loop's handling is restored afterwards.
+    """
+
+    _SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+    def __enter__(self):
+        self._saved = {}
+        self._wakeup = None
+        try:
+            # The loop's handler is driven by the wakeup fd; a signal
+            # handled here must not be handled a second time there.
+            self._wakeup = signal.set_wakeup_fd(-1)
+            for signum in self._SIGNALS:
+                self._saved[signum] = signal.signal(signum, self._raise)
+        except ValueError:          # not the main thread: leave things be
+            pass
+        return self
+
+    @staticmethod
+    def _raise(signum, frame):
+        if _SIGNALS["interrupted"]:
+            kill_all_children()
+            os._exit(130)
+        _SIGNALS["interrupted"] = True
+        raise KeyboardInterrupt
+
+    def __exit__(self, *exc):
+        for signum, handler in self._saved.items():
+            signal.signal(signum, handler)
+        if self._wakeup is not None:
+            signal.set_wakeup_fd(self._wakeup)
+        return False
+
+
 # ─── Pieces of the scan ──────────────────────────────────────
 
 def _database_populated(db_path: str) -> bool:
@@ -688,8 +736,9 @@ async def run_scan(
     try:
         # ─── PHASE A: UNDERSTAND (CPU only) ──────────────────
         console.rule("[bold]Phase A: Understand the codebase")
-        G = _phase_a(config, db, status, should_run_pass, llm,
-                     skip_understanding=(resume or fuzz_only) and populated)
+        with _interruptible_while_blocking():
+            G = _phase_a(config, db, status, should_run_pass, llm,
+                         skip_understanding=(resume or fuzz_only) and populated)
 
         has_native = db.execute(
             "SELECT COUNT(*) FROM files WHERE language IN ('c', 'cpp') "
@@ -1021,7 +1070,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     # A second signal skips the orderly shutdown: every sandboxed process
     # group is killed and the process exits at once.
     loop = asyncio.new_event_loop()
-    interrupted = False
     code = 1
     try:
         task = loop.create_task(run_scan(
@@ -1035,13 +1083,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         ))
 
         def on_signal() -> None:
-            nonlocal interrupted
-            if interrupted:
+            if _SIGNALS["interrupted"]:
                 logger.warning("Second interrupt: killing child processes and exiting now.")
                 kill_all_children()
                 logging.shutdown()
                 os._exit(130)
-            interrupted = True
+            _SIGNALS["interrupted"] = True
             task.cancel()
 
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -1061,7 +1108,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         finally:
             loop.close()
             kill_all_children()
-        if interrupted:
+        if _SIGNALS["interrupted"]:
             # Model requests run in worker threads that cannot be
             # cancelled; a normal interpreter exit would wait for each of
             # them to time out (llm.request_timeout_seconds) before the
