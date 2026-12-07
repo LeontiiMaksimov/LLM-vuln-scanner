@@ -1,82 +1,145 @@
 # Example configuration for the vulnerability scanner.
-# Copy this to config.yaml and customize for your environment.
+# Copy this to config.yaml and customise it for your environment.
+#
+# Only `target.repo_root` is required; every other key has a default.
+# Unknown keys are reported as warnings at startup, so typos do not go
+# unnoticed. Config files written for the earlier Ollama-only version
+# load unchanged.
+#
+# Check a config before a long run:
+#     python -m scanner.main --config config.yaml --check
 
 # ─── Target codebase ──────────────────────────────────────────
 target:
   repo_root: /home/user/code/openbsd-src
   project_name: "OpenBSD"
+  # Descriptive label (e.g. openbsd_kernel, generic_c, generic_cpp).
+  # Informational only: no behaviour depends on it at present.
   project_type: openbsd_kernel
   languages:
     - c
     - cpp
 
 # ─── Database ─────────────────────────────────────────────────
+# The paths below suit the dedicated scan box that
+# scripts/setup-debian.sh prepares. Anywhere else, pass
+# `--workdir DIR` and the database, snapshots, reports, logs and fuzzing
+# scratch space all go under DIR instead.
 database:
   path: /dev/shm/vuln_scanner.db
   snapshot_interval_seconds: 300
   snapshot_dir: /mnt/nvme/scanner/snapshots
 
-# ─── LLM (Ollama) ─────────────────────────────────────────────
+# ─── LLM ──────────────────────────────────────────────────────
 llm:
-  # Ollama host (default port is 11434)
-  host: "http://127.0.0.1:11434"
+  # Which API to speak:
+  #   strata - a Strata-launched model (OpenAI-compatible, default
+  #            endpoint http://127.0.0.1:8080/v1)
+  #   openai - any other OpenAI-compatible /v1 server (llama.cpp server,
+  #            vLLM, LM Studio, a hosted endpoint, ...)
+  #   ollama - the Ollama native API (what this tool originally used)
+  backend: strata
 
-  # Model name as registered with Ollama. Pull it first.
-  #
-  # VRAM budget on a 32GB card (assumes Ollama is configured with
-  # OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0, which the
-  # setup script enables):
-  #
-  #   Q6  model (batiai/gemma4-31b:q6)      ~26 GB   <- default, tight fit
-  #     + KV cache (q8_0, 3x 16K adaptive)   ~3 GB
-  #     + CUDA runtime + activations         ~2 GB
-  #     = ~31 GB total on a 32 GB card
-  #
-  #   Q4  model (gemma4:31b, Q4_K_M)        ~18 GB   <- fallback
-  #     + KV cache + overhead                ~5 GB
-  #     = ~23 GB total (9 GB headroom)
-  #
-  # Run `ollama ps` after first load. If PROCESSOR shows "X%/Y% CPU/GPU"
-  # instead of "100% GPU", the Q6 model didn't fit on your specific
-  # hardware - switch to the Q4 fallback. The scanner warns about this
-  # automatically on warmup.
-  model: "batiai/gemma4-31b:q6"
+  # OpenAI-compatible endpoint, with or without the trailing /v1.
+  # Blank = the backend's default. Start the server first, e.g.:
+  #   strata launch --family qwen --model iq3_s --context 128k \
+  #       --parallel 4 --port 8080 --yes --no-tui
+  base_url: "http://127.0.0.1:8080/v1"
 
-  # Sampling parameters per analysis pass.
-  # Maps to Ollama's 'options' parameter.
+  # Model name. Blank = use the first model the server lists on
+  # GET /v1/models (right for a single-model Strata server).
+  model: ""
+
+  # Context window you launched the server with, in tokens. Prompt
+  # assembly is sized from this, so it matters: a larger window lets the
+  # model see callers, callees, struct definitions and the file
+  # skeleton instead of a bare function. 0 = probe the server, falling
+  # back to a conservative 32768 if it does not say.
+  context_window: 131072
+
+  # Should match the server's parallel slot count (`--parallel`).
+  max_concurrent_requests: 4
+
+  # Name of an environment variable holding an API key. Optional for a
+  # local server. The key itself never goes in this file.
+  api_key_env: ""
+
+  # auto: ask for JSON output (response_format) and stop asking if the
+  #       server rejects it. on: always ask. off: never ask and rely on
+  #       the scanner's own JSON recovery.
+  json_mode: auto
+
+  # Extra fields merged into every OpenAI-compatible request, for
+  # server-specific switches. Example (llama.cpp-style, turns thinking
+  # off for models whose chat template supports it):
+  #   extra_body: {chat_template_kwargs: {enable_thinking: false}}
+  extra_body: {}
+
+  # Sampling per kind of call. `num_predict` is the output-token limit
+  # (sent as max_tokens to OpenAI-compatible servers). A reasoning model
+  # spends part of it thinking, so keep it generous; a call that runs
+  # out is retried with a larger limit.
   sampling:
     individual:
-      temperature: 0.1   # Low for deterministic analysis
-      num_predict: 4096  # max tokens to generate
+      temperature: 0.1
+      num_predict: 8192
       top_p: 0.9
     grouped:
       temperature: 0.1
-      num_predict: 6144  # More room for cross-function reasoning
+      num_predict: 8192
       top_p: 0.9
     architecture:
       temperature: 0.1
-      num_predict: 4096
+      num_predict: 8192
       top_p: 0.9
     judge:
-      temperature: 0.05  # Even lower for verification consistency
-      num_predict: 2048
+      temperature: 0.05   # also used for crash triage
+      num_predict: 6144
       top_p: 0.9
-
-  # Concurrent request limit. On a single RTX 5090 with the 31B model,
-  # 2-3 concurrent works well if you set OLLAMA_NUM_PARALLEL accordingly.
-  max_concurrent_requests: 3
+    harness:
+      temperature: 0.2    # fuzz harness generation and compile fixes
+      num_predict: 8192
+      top_p: 0.9
 
   max_retries: 3
   retry_backoff_seconds: [2, 5, 15]
 
-  # Per-request timeout (seconds). Long because the 31B model can take
-  # 60+ seconds for complex analysis prompts at low temperature.
-  request_timeout_seconds: 300
+  # Per-request timeout (seconds). Large prompts on a local model are
+  # slow; a timeout counts as a failed attempt and is retried.
+  request_timeout_seconds: 600
 
-  # Keep model loaded in VRAM between requests. Without this, Ollama
-  # unloads after 5 minutes of idle, causing 30+ second cold starts
-  # that murder throughput.
-  keep_alive: "24h"
+  # Optional per-role routing. Roles: analysis, judge, harness,
+  # crash_triage. Anything not listed uses the settings above. Use it
+  # when you have a second endpoint - e.g. a different model as the
+  # judge, so the finder's blind spots are not also the judge's:
+  #
+  # roles:
+  #   judge:
+  #     backend: openai
+  #     base_url: "http://127.0.0.1:8081/v1"
+  #     model: ""
+  #     context_window: 65536
+  #     max_concurrent_requests: 2
+  #
+  # Two roles that resolve to the same endpoint and model share one
+  # client (and its concurrency limit).
+
+  # ── Ollama instead of Strata ───────────────────────────────
+  # Replace the keys above with:
+  #
+  #   backend: ollama
+  #   host: "http://127.0.0.1:11434"
+  #   model: "batiai/gemma4-31b:q6"   # any pulled tag; `ollama pull` it first
+  #   max_concurrent_requests: 3       # match OLLAMA_NUM_PARALLEL
+  #   keep_alive: "24h"                # keep the model loaded between calls
+  #   think: false                     # Ollama's reasoning switch
+  #   context_window: 0                # 0 = adaptive num_ctx (16K steps up
+  #                                    # to 65K); set it only if you know the
+  #                                    # model fits in VRAM at that size
+  #
+  # VRAM note for a 32 GB card: the Q6 31B model needs ~26 GB plus KV
+  # cache; if `ollama ps` shows a CPU/GPU split, use a smaller
+  # quantisation. The scanner warns about a split at warm-up.
 
 # ─── Analysis passes to run ───────────────────────────────────
 passes:
@@ -87,41 +150,166 @@ passes:
 
   individual_analysis:
     enabled: true
-    # ALL 12 LENSES. Comment out what you don't need.
-    #
-    # For C/C++ projects (i2pd, OpenBSD userspace):
-    #   All except kernel_privilege
-    # For kernel code (OpenBSD kernel, Linux):
-    #   All 12
-    # For Java/Python:
-    #   Drop memory_safety, cpp_safety, integer_safety, kernel_privilege
+    # Each lens is a specialised prompt for one vulnerability class.
+    # Comment out what does not apply (kernel_privilege for userspace
+    # code; memory_safety, cpp_safety, integer_safety for Java/Python).
     lenses:
-      # Core vulnerability classes (always enable)
       - memory_safety          # buffer overflow, UAF, double-free, uninit
       - crypto                 # weak algos, IV reuse, timing, key mgmt
       - auth_logic             # bypass, TOCTOU, privilege escalation
       - input_validation       # injection, traversal, deserialization
-      # Systems programming (C/C++ projects)
       - concurrency            # races, deadlocks, atomicity, signals
       - cpp_safety             # UB, smart ptrs, iterators, lifetime, RAII
       - integer_safety         # overflow, truncation, signedness, div-by-zero
       - resource_management    # leaks (memory, FD, lock), double-free
-      # Network-facing code
       - network_protocol       # parser bugs, state machines, DoS, deser
-      # Defense in depth
       - side_channel           # timing, cache, oracles, spectre
       - error_handling         # unchecked returns, partial failure, cleanup
       - supply_chain           # hardcoded secrets, insecure defaults
-      # Kernel only (disable for userspace projects)
       # - kernel_privilege     # copyin/copyout, ioctl, privilege, DMA
+
+    # Run a lens on a function only where the function shows some sign
+    # of that vulnerability class; `core_lenses` always run. With 12
+    # lenses this is what lets a scan reach the whole codebase instead
+    # of spending the GPU on irrelevant function x lens pairs.
+    lens_gating: true
+    core_lenses:
+      - memory_safety
+      - input_validation
 
   grouped_analysis:
     enabled: true
+    # Token budget for one call chain analysed together. Sized for a
+    # 16K window; with scale_to_context it grows automatically when the
+    # model's window is larger.
     max_group_tokens: 14000
+    scale_to_context: true
 
   architecture_analysis: true
   judge_verification: true
   reporting: true
+
+# ─── How the analysis phase behaves ───────────────────────────
+analysis:
+  # Stop starting new analysis after this many hours, then verify what
+  # was found and write the reports. 0 = no limit. Work runs best target
+  # first, so a budgeted scan covers the most promising code.
+  # (`--time-budget HOURS` overrides this.) Finish the rest later with
+  # `--resume`.
+  time_budget_hours: 0
+
+  # Give the model surrounding code (file skeleton, local headers,
+  # caller and callee bodies) when its context window allows.
+  rich_context: true
+  # Cap on assembled context per prompt (estimated tokens).
+  max_context_tokens: 24000
+
+  # Judge a function's findings as soon as its lenses finish, so interim
+  # reports already carry verdicts.
+  inline_judge: true
+
+  # After a finding is confirmed, look for the same mistake in sibling
+  # functions (same file, same callers).
+  variant_analysis: true
+  variant_max_siblings: 8
+
+  # Functions analysed concurrently. 0 = llm.max_concurrent_requests.
+  workers: 0
+
+# ─── Fuzzing lane (C/C++) ─────────────────────────────────────
+# libFuzzer + AddressSanitizer/UBSan jobs on the CPU while the model
+# uses the GPU. A crash that reproduces is the strongest evidence the
+# tool can produce and is ranked above everything else in the reports.
+fuzzing:
+  # auto:  fuzz when clang, libFuzzer and the sanitizer runtimes work;
+  #        otherwise run LLM-only and say so at startup.
+  # true:  same, but a missing toolchain is an error.
+  # false: never fuzz.
+  enabled: auto
+
+  # Concurrent build/fuzz jobs. 0 = CPU count minus two.
+  workers: 0
+  scratch_dir: /mnt/nvme/scanner/fuzz
+
+  # Use LLVMFuzzerTestOneInput harnesses already in the repository.
+  use_existing_harnesses: true
+  # Ask the model to write harnesses for the highest-priority parsers.
+  generate_harnesses: true
+  max_generated_targets: 20
+  # Turn LLM findings into targeted fuzz jobs (seeds, or a new harness).
+  hypotheses: true
+  max_hypothesis_targets: 40
+
+  # Fuzzing time is handed out in slices. A target still finding new
+  # coverage gets another slice; a plateaued one is retired. Crashes are
+  # processed when a slice ends, so shorter slices surface them sooner.
+  slice_seconds: 600
+  max_seconds_per_target: 14400
+  plateau_seconds: 300
+
+  input_timeout_seconds: 10
+  max_input_len: 0              # 0 = libFuzzer's default
+
+  # A crash must reproduce this many times in a row to be reported.
+  repro_runs: 3
+  minimize_seconds: 30
+  report_timeouts_and_ooms: false
+  detect_leaks: false
+
+  build:
+    # auto:   compile each harness with the source files it needs
+    #         (found from its #includes and from undefined symbols).
+    #         Works for self-contained code. It does NOT run the
+    #         project's build system: generated headers, config.h and
+    #         external libraries need `recipe`.
+    # recipe: run `setup_commands` once to build the project with
+    #         sanitizers, then link each harness against `link_args`.
+    mode: auto
+    cc: clang
+    cxx: clang++
+    sanitizers: [address, undefined]
+    cflags: []
+    cxxflags: []
+    include_dirs: []            # repo-relative, e.g. [include, src]
+    extra_sources: []           # auto mode: always compile these in
+    # Appended to every harness link line. Auto mode: system libraries
+    # the code needs, e.g. [-lz, -lssl, -lcrypto]. Recipe mode: the
+    # project's own instrumented libraries (see below) plus -l flags.
+    link_args: []
+    compile_timeout_seconds: 300
+    max_fix_attempts: 3         # compiler errors fed back to the model
+
+    # recipe mode. Commands run with bash in a copy of the repository
+    # (copy_repo) with CC, CXX, CFLAGS, CXXFLAGS, FUZZ_CFLAGS,
+    # FUZZ_CXXFLAGS, LIB_FUZZING_ENGINE and SRC exported, like an
+    # OSS-Fuzz build.sh. Example:
+    #   mode: recipe
+    #   setup_commands:
+    #     - ./configure --disable-shared
+    #     - make -j"$(nproc)"
+    #   link_args: [src/.libs/libfoo.a, -lz]
+    #   include_dirs: [include]
+    setup_commands: []
+    setup_timeout_seconds: 3600
+    copy_repo: true
+
+  sandbox:
+    # Builds and fuzzers run with resource limits, in a scratch
+    # directory, never as root, and without network when the host allows
+    # it (bubblewrap, else unshare).
+    #   auto:     isolate when possible, warn when not
+    #   required: disable fuzzing if isolation is unavailable
+    #   off:      do not isolate
+    # This contains accidents; it is not a boundary against hostile
+    # code. Scan untrusted repositories in a VM or container.
+    network_isolation: auto
+    filesystem_isolation: auto
+    # If the scanner itself runs as root, children drop to this user.
+    run_as_user: nobody
+    memory_limit_mb: 4096         # per fuzzer process
+    build_memory_limit_mb: 16384  # per compiler process
+    max_file_size_mb: 2048
+    max_processes: 1024
 
 # ─── Risk scoring weights ─────────────────────────────────────
 risk_scoring:
@@ -132,16 +320,19 @@ risk_scoring:
   high_in_degree: 10
   has_sast_findings: 10
   large_function: 5
+  # These three only affect the order work is done in.
+  reachable_from_input: 15   # within 3 calls of an input source
+  parser_like: 15            # parse/decode/unpack over (buffer, length)
+  recently_changed: 10       # touched in git within recent_days
+  recent_days: 180
 
 # ─── SAST tool paths ──────────────────────────────────────────
 sast:
   semgrep:
     enabled: true
-    # Semgrep is installed via pip into this project's venv. By default
-    # we use the bare name "semgrep" and rely on PATH (the venv's bin/
-    # is first on PATH when you run via scripts/run-scan.sh). Override
-    # with an absolute path if you installed semgrep elsewhere (brew,
-    # snap, system-wide pip, etc).
+    # A bare name is looked up on PATH (the venv's bin/ when you start
+    # the scan through scripts/run-scan.sh). Use an absolute path if
+    # semgrep lives elsewhere.
     binary: semgrep
     configs:
       - "auto"
@@ -186,14 +377,18 @@ output:
     sarif: true
     html: true
     json: true
+  # Rewrite <project>_latest.{html,sarif,json} this often during the
+  # scan (and immediately when a crash is reproduced). 0 = only at the
+  # end.
+  live_report_interval_seconds: 600
 
 # ─── Resource limits ──────────────────────────────────────────
 limits:
-  # Threads for Pass 1 (SAST) and Pass 2 (tree-sitter extraction).
-  # These are CPU-bound, so set high on beefy rigs (e.g. 24 on a 48-thread
-  # CPU leaves headroom for Ollama's CPU helpers and the orchestrator).
-  # Note: the LLM passes do NOT use these - they're gated by GPU throughput.
+  # Threads for SAST and tree-sitter extraction (CPU-bound).
   parser_threads: 24
+  # The three keys below are accepted so older config files keep
+  # loading, but nothing reads them: the scanner does not monitor GPU
+  # temperature or cap its AST cache.
   ast_cache_mb: 20480
   gpu_temp_pause_celsius: 85
   gpu_temp_abort_celsius: 88
@@ -203,21 +398,17 @@ logging:
   level: INFO
   log_file: /var/log/vuln-scanner/scanner.log
   log_individual_findings: false
-  progress_interval_seconds: 30
+  progress_interval_seconds: 30   # accepted, currently unused
 
 # ─── Debug ────────────────────────────────────────────────────
 debug:
-  # Dump EVERY LLM exchange (success or fail) to debug_dir/<tag>.txt.
-  # The DB is the source of truth; this is just so you can skim raw
-  # LLM output without SQL. On a full scan this produces hundreds of
-  # thousands of files - turn it on for a specific pass/lens, or leave
-  # it off and rely on dump_failures_only.
+  # Write EVERY model exchange to debug_dir/<tag>.txt. On a full scan
+  # that is hundreds of thousands of files; leave it off unless you are
+  # debugging a specific pass.
   dump_llm_responses: false
 
-  # Always dump FAILED calls under debug_dir/failures/<tag>.txt, even
-  # when dump_llm_responses is off. Cheap (failures are rare once the
-  # model fits in VRAM) and essential for diagnosing "empty findings"
-  # results - you can see exactly what each attempt got back.
+  # Always write FAILED calls to debug_dir/failures/<tag>.txt. Cheap,
+  # and the quickest way to see why a call produced nothing.
   dump_failures_only: true
 
   debug_dir: /mnt/nvme/scanner/llm_debug

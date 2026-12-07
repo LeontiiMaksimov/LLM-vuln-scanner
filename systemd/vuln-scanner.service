@@ -1,18 +1,26 @@
 # ============================================================
 # systemd unit for the vulnerability scanner.
 #
-# This depends on ollama.service being up (installed by Ollama's
-# install script).
+# The model server (Strata, Ollama, any OpenAI-compatible server) is not
+# managed by this unit: start it separately. The unit waits up to five
+# minutes for the endpoint named in config.yaml to answer, then scans.
+# If you run Ollama as a service, ordering after it is already declared
+# below (After= on a unit that does not exist is ignored).
 #
-# The actual target codebase is set in config.yaml.
+# The target codebase is set in config.yaml.
 # For ad-hoc one-off scans, use scripts/run-scan.sh directly.
+#
+# This unit has not been exercised under systemd since the fuzzing lane
+# was added. Note that the fuzzing sandbox uses bubblewrap/unshare, which
+# need unprivileged user namespaces; do not add hardening options that
+# remove them (PrivateUsers=, RestrictNamespaces=) without setting
+# fuzzing.sandbox.* accordingly.
 # ============================================================
 
 [Unit]
-Description=LLM-powered vulnerability scanner
+Description=LLM + fuzzing vulnerability scanner
 Documentation=file://@PROJECT_ROOT@/README.md
-After=ollama.service network.target
-Requires=ollama.service
+After=network.target ollama.service
 
 [Service]
 Type=simple
@@ -24,20 +32,27 @@ Environment="PATH=@PROJECT_ROOT@/venv/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="PYTHONUNBUFFERED=1"
 Environment="PYTHONPATH=@PROJECT_ROOT@"
 
-# Wait up to 5 minutes for Ollama to be ready before starting
-ExecStartPre=/bin/bash -c 'for i in $(seq 1 60); do curl -sf http://127.0.0.1:11434/api/tags >/dev/null && exit 0; sleep 5; done; exit 1'
+# Wait up to 5 minutes for the scan's prerequisites (above all the model
+# endpoint from config.yaml) before starting. --check scans nothing.
+ExecStartPre=/bin/bash -c 'for i in $(seq 1 30); do @PROJECT_ROOT@/venv/bin/python -m scanner.main --config @PROJECT_ROOT@/config.yaml --check >/dev/null 2>&1 && exit 0; sleep 10; done; @PROJECT_ROOT@/venv/bin/python -m scanner.main --config @PROJECT_ROOT@/config.yaml --check; exit 1'
+TimeoutStartSec=600
 
 ExecStart=@PROJECT_ROOT@/venv/bin/python -m scanner.main \
     --config @PROJECT_ROOT@/config.yaml
 
-# Graceful shutdown - scanner checkpoints frequently so SIGTERM is safe
+# Graceful shutdown: on SIGTERM the scanner stops its fuzzers, writes an
+# interim report and exits; progress is in the database.
 KillSignal=SIGTERM
 TimeoutStopSec=120
 
 # Don't auto-restart - if the scan finishes or fails, that's a state
-# that needs human review. Use scripts/run-scan.sh --resume to continue.
+# that needs human review. Starting the unit again begins a NEW scan
+# (the previous database is moved aside, not deleted). To continue an
+# interrupted one instead: scripts/run-scan.sh <target> --resume
 Restart=no
 
+# Covers the scanner and its fuzzing children (each fuzzer is also
+# capped by fuzzing.sandbox.memory_limit_mb).
 MemoryMax=64G
 
 StandardOutput=journal

@@ -2,12 +2,25 @@
 # ============================================================
 # One-shot Debian setup script for the vulnerability scanner.
 #
-# This installs system dependencies, sets up the Python venv,
-# installs Ollama, configures GPU power limits, and prepares
-# directories.
+# This installs system dependencies (including the clang/libFuzzer
+# toolchain and bubblewrap for the fuzzing lane), sets up the Python
+# venv, configures GPU power limits, and prepares directories.
 #
-# Tested on Debian 12 (bookworm) and Debian 13 (trixie).
+# The model server is your choice (LLM_BACKEND, default "strata"):
+#   LLM_BACKEND=strata  nothing is installed; the script prints how to
+#                       launch a Strata model (install Strata itself from
+#                       its own repository)
+#   LLM_BACKEND=ollama  installs and tunes Ollama, as earlier versions
+#                       of this script always did
+#   LLM_BACKEND=none    skip (remote or already-running endpoint)
+#
+# Originally written for Debian 12 (bookworm) and Debian 13 (trixie).
+# The fuzzing-toolchain and LLM_BACKEND parts added later have NOT been
+# run end to end on a clean Debian install; the same packages were
+# installed by hand on Ubuntu 24.04 during development.
+#
 # Run as root: sudo ./scripts/setup-debian.sh
+#          or: sudo LLM_BACKEND=ollama ./scripts/setup-debian.sh
 # ============================================================
 
 set -euo pipefail
@@ -28,6 +41,12 @@ command -v apt-get >/dev/null || error "Not a Debian-based system"
 
 # Resolve the directory this script lives in (for finding sibling files)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+LLM_BACKEND="${LLM_BACKEND:-strata}"
+case "$LLM_BACKEND" in
+    strata|ollama|none) ;;
+    *) error "LLM_BACKEND must be strata, ollama or none (got '$LLM_BACKEND')" ;;
+esac
 
 # ─── Detect Python ───────────────────────────────────────────
 # We need Python >= 3.11 for asyncio improvements and match statements.
@@ -55,7 +74,7 @@ fi
 if ! command -v nvidia-smi >/dev/null; then
     warn "nvidia-smi not found. Install NVIDIA drivers first:"
     warn "  apt install nvidia-driver firmware-misc-nonfree"
-    warn "Continuing anyway, but Ollama will not use GPU without drivers."
+    warn "Continuing anyway, but a local model will not use the GPU without drivers."
 fi
 
 # ─── System packages ────────────────────────────────────────
@@ -87,6 +106,39 @@ for pkg in cflow cppcheck; do
         warn "  $pkg not available via apt (optional, non-fatal)"
     fi
 done
+
+# ─── Fuzzing toolchain ──────────────────────────────────────
+# clang with libFuzzer and the sanitizer runtimes, llvm-symbolizer for
+# readable stack traces, bubblewrap to isolate builds and fuzzers.
+# Without these the scanner still runs, LLM-only, and says so.
+log "Installing the fuzzing toolchain (clang, libFuzzer, sanitizers, bubblewrap)..."
+apt-get install -y clang llvm || warn "  clang/llvm not installed - fuzzing will be off"
+apt-get install -y bubblewrap || warn "  bubblewrap not installed - fuzzers run with weaker isolation (unshare)"
+
+# The libFuzzer and sanitizer runtime libraries are a separate package
+# whose name carries the clang major version on some releases.
+if command -v clang >/dev/null; then
+    CLANG_MAJOR=$(clang -dumpversion 2>/dev/null | cut -d. -f1)
+    apt-get install -y libclang-rt-dev 2>/dev/null \
+        || apt-get install -y "libclang-rt-${CLANG_MAJOR}-dev" 2>/dev/null \
+        || warn "  compiler-rt package not found (tried libclang-rt-dev, libclang-rt-${CLANG_MAJOR}-dev)"
+
+    FUZZ_SMOKE=$(mktemp -d)
+    echo 'int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { (void)d; (void)n; return 0; }' \
+        > "$FUZZ_SMOKE/smoke.c"
+    if clang -g -fsanitize=fuzzer,address,undefined "$FUZZ_SMOKE/smoke.c" -o "$FUZZ_SMOKE/smoke" 2>"$FUZZ_SMOKE/err" \
+        && "$FUZZ_SMOKE/smoke" -runs=10 >/dev/null 2>&1; then
+        log "  libFuzzer + ASan/UBSan work"
+        FUZZ_TOOLCHAIN_OK=1
+    else
+        warn "  clang cannot build a libFuzzer+ASan binary - fuzzing will be off:"
+        warn "    $(head -3 "$FUZZ_SMOKE/err" | tr '\n' ' ')"
+        FUZZ_TOOLCHAIN_OK=0
+    fi
+    rm -rf "$FUZZ_SMOKE"
+else
+    FUZZ_TOOLCHAIN_OK=0
+fi
 
 # sparse (Linux kernel static checker) - not always available
 apt-get install -y sparse 2>/dev/null || warn "  sparse not available (only needed for kernel code)"
@@ -180,6 +232,8 @@ mkdir -p "$PROJECT_ROOT"
 mkdir -p "$NVME_ROOT/snapshots"
 mkdir -p "$NVME_ROOT/reports"
 mkdir -p "$NVME_ROOT/logs"
+mkdir -p "$NVME_ROOT/fuzz"          # fuzzing scratch: harnesses, corpora, crashes
+mkdir -p "$NVME_ROOT/llm_debug"
 mkdir -p /var/log/vuln-scanner
 
 # ─── Copy project files to PROJECT_ROOT ──────────────────────
@@ -262,6 +316,18 @@ fi
 log "Installing Python dependencies..."
 "${RUNAS[@]}" "$VENV_PATH/bin/pip" install -r "$PROJECT_ROOT/requirements.txt"
 
+# A missing tree-sitter grammar means "zero functions found" for that
+# language, so check now rather than at scan time.
+MISSING_GRAMMARS=$(cd "$PROJECT_ROOT" && "${RUNAS[@]}" "$VENV_PATH/bin/python" -c \
+    "from scanner.extractor import missing_grammars; print(' '.join(missing_grammars(['c','cpp','java','python','javascript','typescript','go','rust'])))" \
+    2>/dev/null || echo "check-failed")
+if [[ -z "$MISSING_GRAMMARS" ]]; then
+    log "  tree-sitter grammars load for all supported languages"
+else
+    warn "  tree-sitter grammars not loading: $MISSING_GRAMMARS"
+    warn "  The scanner will refuse to scan those languages until this is fixed."
+fi
+
 # ─── Install semgrep via pip ─────────────────────────────────
 # Semgrep is NOT in Debian's apt repos. It's distributed as a Python
 # package (which bundles a native binary). This is the official install
@@ -281,21 +347,22 @@ log "Installing Bandit (for scanning Python codebases)..."
 "${RUNAS[@]}" "$VENV_PATH/bin/pip" install bandit 2>/dev/null \
     || warn "  Bandit install failed (only needed for Python targets)"
 
-# ─── Ollama installation ────────────────────────────────────
-log "Installing Ollama..."
+# ─── Model server ───────────────────────────────────────────
+if [[ "$LLM_BACKEND" == "ollama" ]]; then
+    log "Installing Ollama..."
 
-if ! command -v ollama >/dev/null; then
-    curl -fsSL https://ollama.com/install.sh | sh
-    log "  Ollama installed"
-else
-    OLLAMA_VER=$(ollama --version 2>/dev/null || echo "unknown")
-    log "  Ollama already installed: $OLLAMA_VER"
-fi
+    if ! command -v ollama >/dev/null; then
+        curl -fsSL https://ollama.com/install.sh | sh
+        log "  Ollama installed"
+    else
+        OLLAMA_VER=$(ollama --version 2>/dev/null || echo "unknown")
+        log "  Ollama already installed: $OLLAMA_VER"
+    fi
 
-# Configure Ollama for our workload via systemd drop-in
-log "Configuring Ollama for sustained workloads..."
-mkdir -p /etc/systemd/system/ollama.service.d
-cat > /etc/systemd/system/ollama.service.d/override.conf <<EOF
+    # Configure Ollama for our workload via systemd drop-in
+    log "Configuring Ollama for sustained workloads..."
+    mkdir -p /etc/systemd/system/ollama.service.d
+    cat > /etc/systemd/system/ollama.service.d/override.conf <<EOF
 [Service]
 # Allow up to 3 concurrent requests (matches scanner max_concurrent_requests).
 # Each parallel slot duplicates the KV cache - if you see CPU/GPU split in
@@ -334,16 +401,26 @@ Environment="OLLAMA_MODELS=$NVME_ROOT/ollama"
 Environment="OLLAMA_HOST=127.0.0.1:11434"
 EOF
 
-mkdir -p "$NVME_ROOT/ollama"
-chown -R "$SCANNER_USER:$SCANNER_USER" "$NVME_ROOT/ollama"
+    mkdir -p "$NVME_ROOT/ollama"
+    chown -R "$SCANNER_USER:$SCANNER_USER" "$NVME_ROOT/ollama"
 
-systemctl daemon-reload
-systemctl restart ollama
-systemctl enable ollama
+    systemctl daemon-reload
+    systemctl restart ollama
+    systemctl enable ollama
 
-log "  Ollama configured. Pull the model with:"
-log "    ollama pull gemma4:31b              # default Q4_K_M, ~18GB, RECOMMENDED"
-log "    ollama pull batiai/gemma4-31b:q6   # Q6 ~26GB, tight fit on 32GB GPU"
+    log "  Ollama configured. Pull the model with:"
+    log "    ollama pull gemma4:31b              # default Q4_K_M, ~18GB, RECOMMENDED"
+    log "    ollama pull batiai/gemma4-31b:q6   # Q6 ~26GB, tight fit on 32GB GPU"
+elif [[ "$LLM_BACKEND" == "strata" ]]; then
+    log "Model server: Strata (not installed by this script)."
+    if command -v strata >/dev/null; then
+        log "  strata found: $(command -v strata)"
+    else
+        warn "  'strata' is not on PATH. Install it from its repository, then launch a model."
+    fi
+else
+    log "Model server: none installed (LLM_BACKEND=none)."
+fi
 
 # ─── GPU power management ───────────────────────────────────
 if command -v nvidia-smi >/dev/null; then
@@ -387,8 +464,7 @@ fi
 if [[ "$INSTALL_MODE" == "system_wide" || "${INSTALL_SYSTEMD:-0}" == "1" ]]; then
     log "Installing systemd unit..."
 
-    # Note: ollama.service is installed by the ollama installer script.
-    # We only install our scanner unit.
+    # The unit does not manage the model server; start that separately.
     cp "$PROJECT_ROOT/systemd/vuln-scanner.service" /etc/systemd/system/
 
     sed -i "s|@PROJECT_ROOT@|$PROJECT_ROOT|g" /etc/systemd/system/vuln-scanner.service
@@ -416,25 +492,46 @@ command -v cppcheck >/dev/null && echo "  cppcheck: $(cppcheck --version 2>&1 | 
 [[ -x "$VENV_PATH/bin/semgrep" ]] && echo "  semgrep: $($VENV_PATH/bin/semgrep --version 2>/dev/null || echo 'installed')" || echo "  semgrep: not installed"
 [[ -x "$VENV_PATH/bin/bandit" ]]  && echo "  bandit:  installed" || echo "  bandit:  not installed"
 echo ""
-echo "Next steps:"
-echo "  1. Pull the model:        ollama pull batiai/gemma4-31b:q6"
-echo "  2. Verify GPU placement:  ollama run batiai/gemma4-31b:q6 hi && ollama ps"
-echo "                            PROCESSOR column must show '100% GPU'"
-echo "                            If split, fall back to: ollama pull gemma4:31b"
-echo "  3. Customize config:      cp $PROJECT_ROOT/config.example.yaml $PROJECT_ROOT/config.yaml"
-echo "  4. Edit config to point at your target codebase"
-if [[ "$HAVE_SYSTEMD_UNIT" == "1" ]]; then
-    echo "  5. Run a scan:            systemctl start vuln-scanner"
-    echo "                       or:  $PROJECT_ROOT/scripts/run-scan.sh /path/to/code"
+command -v clang    >/dev/null && echo "  clang:   $(clang --version 2>&1 | head -1)" || echo "  clang:   not installed"
+command -v bwrap    >/dev/null && echo "  bwrap:   $(bwrap --version 2>&1 | head -1)" || echo "  bwrap:   not installed"
+if [[ "$FUZZ_TOOLCHAIN_OK" == "1" ]]; then
+    echo "  fuzzing: libFuzzer + sanitizers OK"
 else
-    echo "  5. Run a scan:            $PROJECT_ROOT/scripts/run-scan.sh /path/to/code"
+    echo "  fuzzing: NOT AVAILABLE - scans will be LLM-only"
 fi
 echo ""
-echo "Dry run (no GPU, validates pipeline):"
+echo "Next steps:"
+if [[ "$LLM_BACKEND" == "ollama" ]]; then
+    echo "  1. Pull a model:          ollama pull batiai/gemma4-31b:q6   (or any other tag)"
+    echo "  2. Verify GPU placement:  ollama run <model> hi && ollama ps"
+    echo "                            PROCESSOR column must show '100% GPU'"
+    echo "  3. Create the config:     cp $PROJECT_ROOT/config.example.yaml $PROJECT_ROOT/config.yaml"
+    echo "                            then switch its llm section to the Ollama block"
+    echo "                            (see the comments in that section)"
+else
+    echo "  1. Launch a model:        strata launch --family qwen --model iq3_s --context 128k \\"
+    echo "                                --parallel 4 --port 8080 --yes --no-tui"
+    echo "  2. Check it is up:        strata launch --status"
+    echo "  3. Create the config:     cp $PROJECT_ROOT/config.example.yaml $PROJECT_ROOT/config.yaml"
+    echo "                            (llm.context_window and llm.max_concurrent_requests"
+    echo "                            should match --context and --parallel)"
+fi
+echo "  4. Edit config.yaml to point at your target codebase"
+echo "  5. Preflight:             $PROJECT_ROOT/scripts/run-scan.sh /path/to/code --check"
+if [[ "$HAVE_SYSTEMD_UNIT" == "1" ]]; then
+    echo "  6. Run a scan:            systemctl start vuln-scanner"
+    echo "                       or:  $PROJECT_ROOT/scripts/run-scan.sh /path/to/code"
+else
+    echo "  6. Run a scan:            $PROJECT_ROOT/scripts/run-scan.sh /path/to/code"
+fi
+echo ""
+echo "Dry run (no model, validates the pipeline up to the call graph):"
 echo "  $VENV_PATH/bin/python -m scanner.main --config $PROJECT_ROOT/config.yaml --dry-run"
 echo ""
 echo "Monitor:"
-echo "  journalctl -u ollama -f"
+if [[ "$LLM_BACKEND" == "ollama" ]]; then
+    echo "  journalctl -u ollama -f"
+fi
 if [[ "$HAVE_SYSTEMD_UNIT" == "1" ]]; then
     echo "  journalctl -u vuln-scanner -f"
 fi

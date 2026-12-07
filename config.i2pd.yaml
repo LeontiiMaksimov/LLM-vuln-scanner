@@ -4,6 +4,14 @@
 # Copy to config.yaml inside the scanner tree and edit target.repo_root
 # to point at your local i2pd clone. Everything else is pre-tuned.
 #
+# The llm section below is the original Ollama setup and still works as
+# is. To use a Strata-launched (or any OpenAI-compatible) model instead,
+# replace it with the llm section from config.example.yaml.
+#
+# NOT VALIDATED: the scanner's fuzzing lane has never been run against
+# i2pd. The `fuzzing` section at the end is a starting point, not a
+# tested recipe - run `--check`, then watch the first builds in the log.
+#
 # Why these choices:
 #   - i2pd is pure C++ with heavy crypto + network protocol parsing.
 #     All 11 C/C++-relevant lenses are enabled; kernel_privilege is
@@ -179,6 +187,45 @@ output:
     sarif: true
     html: true
     json: true
+
+  live_report_interval_seconds: 600
+
+# ─── Analysis behaviour ──────────────────────────────────────
+analysis:
+  time_budget_hours: 0        # e.g. 12 for an overnight run; --resume continues
+  rich_context: true          # only takes effect with a context window > ~16K
+  inline_judge: true
+  variant_analysis: true
+
+# ─── Fuzzing lane (UNTESTED on i2pd - see the note at the top) ──
+fuzzing:
+  # auto: fuzz if clang + libFuzzer + sanitizers work, else LLM-only.
+  enabled: auto
+  scratch_dir: /mnt/nvme/scanner/fuzz/i2pd
+  # i2pd has no libFuzzer harnesses in its tree (as far as we know), so
+  # every target is a model-written harness. Message and packet parsers
+  # are the obvious candidates and the risk scoring already favours them.
+  max_generated_targets: 20
+  slice_seconds: 600
+  build:
+    # Auto mode compiles each harness together with the i2pd source
+    # files it turns out to need and links the system libraries below.
+    # Whether i2pd's sources compile cleanly that way has not been tried.
+    mode: auto
+    cxxflags: ["-std=c++17"]
+    include_dirs: [libi2pd, libi2pd_client, i18n]
+    link_args: [-lssl, -lcrypto, -lz, -lboost_filesystem,
+                -lboost_program_options, -lpthread]
+
+    # If auto mode cannot build i2pd's sources, build its static
+    # libraries once with the project's own Makefile and link against
+    # them instead. Adjust the make invocation to your i2pd version:
+    #
+    # mode: recipe
+    # setup_commands:
+    #   - make -j"$(nproc)" libi2pd.a libi2pdclient.a libi2pdlang.a CXX="$CXX" CXXFLAGS="$CXXFLAGS"
+    # link_args: [libi2pdclient.a, libi2pd.a, libi2pdlang.a, -lssl, -lcrypto,
+    #             -lz, -lboost_filesystem, -lboost_program_options, -lpthread]
 
 # ─── Limits ──────────────────────────────────────────────────
 limits:
