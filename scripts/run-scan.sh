@@ -114,7 +114,7 @@ fi
 export PYTHONPATH="$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="$VENV/bin:$PATH"
 # What the scanner prints as "to continue this scan" after Ctrl-C.
-SCANNER_RESUME_COMMAND="$(printf '%q ' "$0" "$TARGET" "$@")"
+SCANNER_RESUME_COMMAND="$(printf '%q ' "$0" "$TARGET" "${CONFIG_ARGS[@]}" "$@")"
 export SCANNER_RESUME_COMMAND
 
 exec "$VENV/bin/python" -m scanner.main \
