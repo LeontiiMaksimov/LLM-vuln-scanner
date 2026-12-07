@@ -28,10 +28,27 @@ CONTEXT SIZING:
     window by clamping the output budget.
 
 CIRCUIT BREAKER:
-    If the endpoint is unreachable for several calls in a row, analyze()
-    raises LLMUnavailableError instead of returning "no findings" - a
-    scan must never mark thousands of functions as analysed-and-clean
-    because the model server died overnight.
+    A scan must neither die on a transient blip nor spend hours marking
+    every function 'error' because the model server died overnight.
+    Calls that fail without the server producing any content (refused
+    connections, 502/503/504 from a proxy, timeouts, other HTTP errors)
+    are counted. After UNAVAILABLE_THRESHOLD such calls in a row the
+    endpoint is probed (GET models) until it answers or
+    llm.outage_grace_seconds pass:
+      * it never answers: LLMUnavailableError - the scan stops with a
+        report and exit code 7, resumable;
+      * it answers: the server is up but slow or erroring; the scan goes
+        on, and is stopped only if SYSTEMIC_FAILURE_LIMIT calls in a row
+        fail (a server that answers health checks but no request).
+    A single call that succeeds resets the count.
+
+CONTEXT OVERFLOW:
+    Token counts are estimated (len/4) and real tokenizers cut dense
+    code finer, so prompts are sized with a safety factor (see
+    context.TOKEN_ESTIMATE_SAFETY) that grows when the server's own
+    prompt_tokens show the estimate running low. A request the server
+    still rejects as too long is retried with its surrounding context cut
+    down ("shrink"), not failed.
 
 ROLE ROUTING:
     LLMRouter maps roles (analysis, judge, harness, crash_triage) to
@@ -58,8 +75,10 @@ from pathlib import Path
 from typing import Optional
 
 from scanner.config import LLMConfig, SamplingConfig, DebugConfig, LLM_ROLES
+from scanner.context import TOKEN_ESTIMATE_SAFETY
 from scanner.llm_backends import (
-    LLMBackend, BackendUnavailable, create_backend,
+    LLMBackend, BackendTimeout, BackendUnavailable, ContextOverflow,
+    create_backend,
 )
 
 
@@ -74,6 +93,12 @@ class LLMUnavailableError(RuntimeError):
 # callers can tell "the model found nothing" from "the model never
 # answered".
 FAILED_KEY = "_llm_failed"
+
+
+# Internal markers on a failed result: no attempt got any content from
+# the server, and the last error. Removed before the result is returned.
+_NO_CONTENT_KEY = "_no_content"
+_LAST_ERROR_KEY = "_last_error"
 
 
 def call_failed(result: Optional[dict]) -> bool:
@@ -242,9 +267,14 @@ def _write_debug_dump(
 class LLMClient:
     """One model endpoint with retries, JSON recovery and statistics."""
 
-    # Consecutive analyze() calls that failed purely on transport errors
-    # before the endpoint is declared down.
+    # Consecutive analyze() calls that failed without the server
+    # producing any content before the endpoint is health-checked.
     UNAVAILABLE_THRESHOLD = 4
+    # Consecutive such failures, with the endpoint answering health
+    # checks, after which the scan stops anyway: every call is failing.
+    SYSTEMIC_FAILURE_LIMIT = 24
+    # Seconds between health probes while waiting out an outage.
+    PROBE_INTERVAL_SECONDS = 15
 
     def __init__(
         self,
@@ -257,14 +287,46 @@ class LLMClient:
         self.backend = backend or create_backend(config)
         self.semaphore = asyncio.Semaphore(max(1, config.max_concurrent_requests))
         self.stats = LLMStats()
-        self._transport_failure_streak = 0
+        # Calls in a row that failed with no content from the server.
+        self._failure_streak = 0
+        self._next_health_check = self.UNAVAILABLE_THRESHOLD
+        self._probe_lock: Optional[asyncio.Lock] = None
+        # Real prompt tokens per estimated token, as last observed.
+        self._token_ratio = TOKEN_ESTIMATE_SAFETY
+        self._ratio_warned = False
 
     @property
     def model(self) -> str:
         return self.backend.model
 
     def context_window(self) -> int:
-        return self.backend.context_window()
+        """
+        The window prompts are sized for, in ESTIMATED tokens' terms:
+        the server's window, scaled down when its tokenizer has been seen
+        to cut prompts finer than the safety factor allows for.
+        """
+        window = self.backend.context_window()
+        if self._token_ratio > TOKEN_ESTIMATE_SAFETY:
+            window = int(window * TOKEN_ESTIMATE_SAFETY / self._token_ratio)
+        return window
+
+    def _safe_tokens(self, estimated: int) -> int:
+        """An estimated token count turned into a safe upper bound."""
+        return int(estimated * self._token_ratio)
+
+    def _observe_tokens(self, estimated: int, real: int) -> None:
+        """Learn the real/estimated ratio from the server's usage data."""
+        if estimated < 500 or real <= 0:
+            return
+        ratio = min(2.0, real / estimated * 1.05)
+        if ratio > self._token_ratio:
+            self._token_ratio = ratio
+            if not self._ratio_warned and ratio > TOKEN_ESTIMATE_SAFETY:
+                self._ratio_warned = True
+                logger.info(
+                    "%s counts %.2fx the estimated prompt tokens; prompts "
+                    "are sized for that from now on.",
+                    self.backend.describe(), real / estimated)
 
     # ── Public API ───────────────────────────────────────────
 
@@ -300,13 +362,14 @@ class LLMClient:
         usr_tokens = len(user_prompt) // 4
         total_tokens = sys_tokens + usr_tokens
         num_predict = sampling.num_predict
+        safe_tokens = self._safe_tokens(total_tokens)
 
         if self.backend.per_request_context:
-            num_ctx = _compute_num_ctx(total_tokens, num_predict)
+            num_ctx = _compute_num_ctx(safe_tokens, num_predict)
         else:
             # Fixed window: keep the output budget inside what is left.
             num_ctx = self.backend.context_window()
-            room = num_ctx - total_tokens - 256
+            room = num_ctx - safe_tokens - 256
             if room < num_predict:
                 num_predict = max(512, room)
 
@@ -316,7 +379,7 @@ class LLMClient:
             f"max_out={num_predict} num_ctx={num_ctx}"
         )
 
-        if total_tokens > num_ctx - num_predict - 256:
+        if safe_tokens > num_ctx - num_predict - 256:
             logger.warning(
                 f"LARGE PROMPT [{debug_tag or '-'}]: ~{total_tokens} tokens "
                 f"with context {num_ctx}. Response may be truncated."
@@ -334,25 +397,93 @@ class LLMClient:
             "num_ctx": num_ctx,
         }
 
-        async with self.semaphore:
-            result = await self._call_with_recovery(
-                messages=messages,
-                base_options=base_options,
-                force_json=force_json,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                debug_tag=debug_tag,
-                minimal_system_prompt=minimal_system_prompt,
-            )
-
-        if self._transport_failure_streak >= self.UNAVAILABLE_THRESHOLD:
-            raise LLMUnavailableError(
-                f"{self.backend.describe()} has been unreachable for "
-                f"{self._transport_failure_streak} consecutive calls. "
-                f"Progress is saved; fix the model server and rerun with "
-                f"--resume."
-            )
+        for _ in range(2):
+            async with self.semaphore:
+                result = await self._call_with_recovery(
+                    messages=messages,
+                    base_options=base_options,
+                    force_json=force_json,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    debug_tag=debug_tag,
+                    minimal_system_prompt=minimal_system_prompt,
+                )
+            if not result.get(_NO_CONTENT_KEY):
+                return result
+            result.pop(_NO_CONTENT_KEY, None)
+            if not await self._after_failed_call(result.pop(_LAST_ERROR_KEY, "")):
+                return result
+            # The endpoint was down and came back while we waited: this
+            # call deserves its answer (one more try, not a loop).
         return result
+
+    async def _after_failed_call(self, last_error: str) -> bool:
+        """
+        Count a call that got no content from the server; at the
+        thresholds, health-check the endpoint (see CIRCUIT BREAKER).
+        Returns True if the endpoint was found down and then came back,
+        i.e. the failed call is worth repeating. Raises
+        LLMUnavailableError when the scan should stop.
+        """
+        self._failure_streak += 1
+        if self._failure_streak < self._next_health_check:
+            return False
+        if self._probe_lock is None:
+            self._probe_lock = asyncio.Lock()
+        async with self._probe_lock:
+            if self._failure_streak < self._next_health_check:
+                return False        # a concurrent call handled it
+            streak = self._failure_streak
+            up_now = await self._probe()
+            came_back = False
+            if not up_now:
+                grace = max(0, self.config.outage_grace_seconds)
+                logger.error(
+                    "%s: %d calls in a row failed and it does not answer a "
+                    "health check (%s). Waiting up to %ds for it to come back.",
+                    self.backend.describe(), streak, last_error[:200], grace)
+                deadline = time.monotonic() + grace
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(min(self.PROBE_INTERVAL_SECONDS,
+                                            max(0.0, deadline - time.monotonic())))
+                    if await self._probe():
+                        came_back = True
+                        break
+                if not came_back:
+                    raise LLMUnavailableError(
+                        f"{self.backend.describe()} has been unreachable for "
+                        f"{streak} consecutive calls and {grace}s of health "
+                        f"checks (last error: {last_error[:300]}). Progress "
+                        f"is saved; fix the model server and rerun with "
+                        f"--resume.")
+                logger.warning("%s answers again; continuing.",
+                               self.backend.describe())
+                self._failure_streak = 0
+                self._next_health_check = self.UNAVAILABLE_THRESHOLD
+                return True
+            if streak >= self.SYSTEMIC_FAILURE_LIMIT:
+                raise LLMUnavailableError(
+                    f"{self.backend.describe()} answers health checks, but "
+                    f"the last {streak} calls all failed (last error: "
+                    f"{last_error[:300]}). Progress is saved; check the "
+                    f"server's log (model loaded? out of memory? timeout "
+                    f"too short for llm.request_timeout_seconds?) and rerun "
+                    f"with --resume.")
+            logger.warning(
+                "%s: %d calls in a row failed (last error: %s), but it "
+                "answers health checks; continuing. The failed items are "
+                "retried by --resume.", self.backend.describe(), streak,
+                last_error[:200])
+            self._next_health_check = streak + self.UNAVAILABLE_THRESHOLD * 2
+            return False
+
+    async def _probe(self) -> bool:
+        """Does the endpoint answer a cheap request at all?"""
+        try:
+            await asyncio.to_thread(self.backend.list_models)
+            return True
+        except Exception:
+            return False
 
     # ── Retry engine ─────────────────────────────────────────
 
@@ -380,6 +511,7 @@ class LLMClient:
 
         empty_streak = 0       # consecutive empty responses so far
         json_nudge_count = 0   # nudge attempts made for bad JSON
+        overflows = 0          # "prompt too long" rejections so far
         current_messages = list(messages)
 
         attempts: list[AttemptRecord] = []
@@ -402,6 +534,7 @@ class LLMClient:
                 user_prompt=user_prompt,
                 json_nudge_count=json_nudge_count,
                 minimal_system_prompt=minimal_system_prompt,
+                shrink_level=overflows,
             )
             if strategy.startswith("grow_output") and attempts and \
                     options["num_predict"] <= attempts[-1].num_predict:
@@ -452,6 +585,9 @@ class LLMClient:
                 record.duration_s = time.time() - start
                 record.in_tokens = result.prompt_tokens
                 record.out_tokens = result.completion_tokens
+                self._observe_tokens(
+                    sum(len(m["content"]) for m in attempt_messages) // 4,
+                    result.prompt_tokens)
 
                 self.stats.total_duration_seconds += record.duration_s
                 self.stats.total_input_tokens += record.in_tokens
@@ -529,11 +665,26 @@ class LLMClient:
             except Exception as e:
                 record.duration_s = time.time() - start
                 record.outcome = (
-                    "unavailable" if isinstance(e, BackendUnavailable)
+                    "overflow" if isinstance(e, ContextOverflow)
+                    else "timeout" if isinstance(e, BackendTimeout)
+                    else "unavailable" if isinstance(e, BackendUnavailable)
                     else "exception"
                 )
                 record.exception = f"{type(e).__name__}: {e!r}"
                 attempts.append(record)
+
+                if record.outcome == "overflow":
+                    # Too long for the window after all: cut the
+                    # surrounding context down and send it again.
+                    overflows += 1
+                    if not self.backend.per_request_context:
+                        # The prompt was at least window - output tokens
+                        # long: the estimate ran low, so learn from it.
+                        self._observe_tokens(
+                            sum(len(m["content"]) for m in attempt_messages) // 4,
+                            options["num_ctx"] - options["num_predict"])
+                    next_strategy = "shrink" if overflows <= 2 else "minimal"
+                    continue
 
                 err_str = str(e).lower()
                 is_oom = "out of memory" in err_str or "cuda" in err_str
@@ -553,30 +704,39 @@ class LLMClient:
                     )
 
                 # A dead endpoint will not come back within one ladder:
-                # three connection failures in a row end this call (the
+                # three transport failures in a row end this call (the
                 # circuit breaker in analyze() takes it from there).
+                transport = ("unavailable", "timeout")
                 if (len(attempts) >= 3 and
-                        all(a.outcome == "unavailable" for a in attempts[-3:])):
+                        all(a.outcome in transport for a in attempts[-3:])):
                     break
 
                 # Treat exceptions like empties for strategy selection,
-                # but retry the same request after a pure transport error.
+                # but retry the same request after a pure transport error,
+                # and a smaller one after a second timeout in a row.
                 if record.outcome == "unavailable":
                     next_strategy = strategy
+                elif record.outcome == "timeout":
+                    repeated = len(attempts) >= 2 and attempts[-2].outcome == "timeout"
+                    next_strategy = "minimal" if repeated else strategy
                 else:
                     next_strategy = self._next_on_empty(empty_streak + 1)
                 continue
 
         # Loop exited. Either we broke (success) or ran out of attempts.
+        no_content = False
         if final_parsed is None:
             self.stats.failed_requests += 1
             final_outcome = self._classify_final(attempts)
             self._log_final_failure(debug_tag, attempts, final_outcome)
             final_parsed = {"findings": [], FAILED_KEY: True}
-            if final_outcome == "unavailable":
-                self._transport_failure_streak += 1
+            # Not one attempt got an answer from the model: a server or
+            # transport problem, which the circuit breaker counts.
+            no_content = all(a.outcome in ("unavailable", "timeout", "exception")
+                             for a in attempts)
         else:
-            self._transport_failure_streak = 0
+            self._failure_streak = 0
+            self._next_health_check = self.UNAVAILABLE_THRESHOLD
 
         # Debug dump (regardless of success/fail, if enabled)
         if self.debug.dump_llm_responses and debug_tag:
@@ -602,6 +762,9 @@ class LLMClient:
                 parsed=None,
             )
 
+        if no_content:
+            final_parsed[_NO_CONTENT_KEY] = True
+            final_parsed[_LAST_ERROR_KEY] = attempts[-1].exception if attempts else ""
         return final_parsed
 
     # ── Strategy picking ─────────────────────────────────────
@@ -645,6 +808,7 @@ class LLMClient:
         user_prompt: str,
         json_nudge_count: int,
         minimal_system_prompt: Optional[str] = None,
+        shrink_level: int = 0,
     ) -> tuple[dict, list[dict]]:
         """Return (options, messages) for the given strategy."""
         options = dict(base_options)
@@ -652,6 +816,15 @@ class LLMClient:
 
         if strategy == "original":
             return options, list(base_messages)
+
+        if strategy == "shrink":
+            # The server said the prompt does not fit: keep the target
+            # and the task, cut the surrounding context to 60% per try.
+            target = int(len(user_prompt) * (0.6 ** max(1, shrink_level)))
+            messages = [dict(m) for m in base_messages]
+            messages[-1]["content"] = self._shrink_user_prompt(user_prompt, target)
+            self._fit_context(options, messages, fixed_window)
+            return options, messages
 
         if strategy == "grow_output":
             # Give the model more room for thinking + answer. Recompute
@@ -701,13 +874,12 @@ class LLMClient:
         # Unknown strategy - fall through to original
         return options, list(base_messages)
 
-    @staticmethod
-    def _fit_context(options: dict, messages: list[dict], fixed_window: bool) -> None:
+    def _fit_context(self, options: dict, messages: list[dict], fixed_window: bool) -> None:
         """
         After changing num_predict: for Ollama pick the ladder step that
         fits; for a fixed-window server shrink the output budget to fit.
         """
-        input_tokens = sum(len(m["content"]) // 4 for m in messages)
+        input_tokens = self._safe_tokens(sum(len(m["content"]) // 4 for m in messages))
         if fixed_window:
             room = options["num_ctx"] - input_tokens - 256
             options["num_predict"] = max(512, min(options["num_predict"], room))
@@ -715,6 +887,33 @@ class LLMClient:
             options["num_ctx"] = _compute_num_ctx(
                 input_tokens, options["num_predict"]
             )
+
+    @staticmethod
+    def _shrink_user_prompt(user_prompt: str, max_chars: int) -> str:
+        """
+        Cut a rich prompt down to about `max_chars` by shortening the
+        surrounding-context section at its front, keeping the target,
+        the finding (for a judge) and the task intact. Falls back to
+        _trim_user_prompt when there is no such section.
+        """
+        if len(user_prompt) <= max_chars:
+            return user_prompt
+        starts = [p for p in (user_prompt.find(m) for m in (
+            "\n## Target Function", "\n## Code Context", "## Function Body"))
+            if p > 0]
+        if not starts:
+            return LLMClient._trim_user_prompt(user_prompt, max_chars)
+        boundary = min(starts)
+        head, tail = user_prompt[:boundary], user_prompt[boundary:]
+        room = max_chars - len(tail) - 120
+        if room < 200:
+            return LLMClient._trim_user_prompt(user_prompt, max_chars)
+        cut = head.rfind("\n", 0, room)
+        head = head[:cut if cut > 0 else room]
+        if head.count("```") % 2:
+            head += "\n```"
+        return (head + "\n[... surrounding context cut to fit the model's "
+                "context window ...]\n" + tail)
 
     @staticmethod
     def _trim_user_prompt(user_prompt: str, max_chars: int) -> str:
@@ -807,7 +1006,9 @@ class LLMClient:
             return "all_empty"
         if all(o == "unavailable" for o in outcomes):
             return "unavailable"
-        if all(o in ("exception", "unavailable") for o in outcomes):
+        if all(o in ("unavailable", "timeout") for o in outcomes):
+            return "unreachable_or_timeout"
+        if all(o in ("exception", "unavailable", "timeout", "overflow") for o in outcomes):
             return "all_exceptions"
         if outcomes.count("bad_json") >= 3:
             return "json_unparseable"
@@ -827,7 +1028,8 @@ class LLMClient:
         empties = sum(1 for a in attempts if a.outcome == "empty")
         bad_json = sum(1 for a in attempts if a.outcome == "bad_json")
         excs = sum(
-            1 for a in attempts if a.outcome in ("exception", "unavailable")
+            1 for a in attempts
+            if a.outcome in ("exception", "unavailable", "timeout", "overflow")
         )
 
         tag_part = f" [{debug_tag}]" if debug_tag else ""
@@ -854,7 +1056,7 @@ class LLMClient:
                 f"No content received in any attempt. "
                 + (
                     f"Endpoint unreachable: {attempts[-1].exception[:200]}"
-                    if final_outcome == "unavailable" else
+                    if final_outcome in ("unavailable", "unreachable_or_timeout") else
                     "Likely CPU offload, OOM, or reasoning that exhausted "
                     "the output budget. Check the model server's logs."
                 )

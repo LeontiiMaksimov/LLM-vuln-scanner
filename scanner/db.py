@@ -121,13 +121,24 @@ def reset_interrupted_work(db: sqlite3.Connection) -> dict:
     and variant analysis like any other.
     """
     stats = {}
+    # A function cut off mid-analysis never had its findings judged or
+    # turned into hypotheses: all its lenses run again. One that finished
+    # with a failed lens did process the findings of the lenses that
+    # worked (recorded in function_lens_progress): those are kept, and
+    # only the missing lenses run again.
+    db.execute(
+        "DELETE FROM function_lens_progress WHERE function_id IN "
+        "(SELECT id FROM functions WHERE scan_status = 'analyzing')")
     db.execute(
         """
         DELETE FROM llm_findings
         WHERE verification_status IS NULL AND origin = 'llm'
           AND evidence_tier = 'unverified'
-          AND (function_id IN (SELECT id FROM functions
-                               WHERE scan_status IN ('analyzing', 'error'))
+          AND ((function_id IN (SELECT id FROM functions
+                                WHERE scan_status IN ('analyzing', 'error'))
+                AND NOT EXISTS (SELECT 1 FROM function_lens_progress p
+                                WHERE p.function_id = llm_findings.function_id
+                                  AND p.lens = llm_findings.lens))
                OR group_id IN (SELECT id FROM function_groups
                                WHERE scan_status IN ('analyzing', 'error')))
         """

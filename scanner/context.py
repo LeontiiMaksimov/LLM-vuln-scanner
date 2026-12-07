@@ -58,6 +58,14 @@ _SHARES = (("file", 0.40), ("headers", 0.20), ("callees", 0.20), ("callers", 0.2
 _LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
 
 
+# Real tokenizers cut C and C++ finer than len/4: about 3-3.5 characters
+# per token is typical, less for dense code full of short identifiers and
+# operators. Budgets that must fit the server's window assume the real
+# count may be this much higher than the estimate (LLMClient raises it
+# further when the server's own usage figures show more).
+TOKEN_ESTIMATE_SAFETY = 1.3
+
+
 def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
@@ -69,11 +77,14 @@ def prompt_budget(
     cap: int,
 ) -> int:
     """
-    Tokens available for the user prompt: what the window leaves after
-    the system prompt, the output budget and a safety margin - capped,
-    because a prompt that fills a 128K window is slow and unfocused.
+    Tokens (estimated, len/4) available for the user prompt: what the
+    window leaves after the output budget and a margin, converted to
+    estimated tokens with TOKEN_ESTIMATE_SAFETY, minus the system prompt -
+    capped, because a prompt that fills a 128K window is slow and
+    unfocused.
     """
-    room = context_window - max_output_tokens - system_prompt_tokens - 1024
+    room = int((context_window - max_output_tokens - 1024)
+               / TOKEN_ESTIMATE_SAFETY) - system_prompt_tokens
     return max(0, min(cap, room))
 
 

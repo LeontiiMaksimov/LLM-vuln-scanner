@@ -392,10 +392,14 @@ trust inside a VM or container.
   corpora.
 - Without `--resume`, an existing database with results in it is moved
   aside (`scan.db.prev-<timestamp>`), never deleted.
-- If the model endpoint stops answering, the scan stops after four
-  consecutive unreachable calls instead of marking thousands of
-  functions as failed, writes a report of what it has, and exits with
-  code 7. Fix the server and `--resume`.
+- If the model endpoint stops answering (refused connections, 502/503/
+  504 from a proxy, timeouts), after four failed calls in a row it is
+  health-checked; if it does not come back within
+  `llm.outage_grace_seconds` (default 300) the scan stops instead of
+  marking thousands of functions as failed, writes a report of what it
+  has, and exits with code 7. A server that answers health checks but
+  fails 24 calls in a row stops the scan the same way. Fix the server
+  and `--resume`.
 
 ### Exit codes
 
@@ -453,7 +457,7 @@ paths are relative to where you run it.
 | Symptom | Cause and fix |
 |---|---|
 | `Cannot reach http://127.0.0.1:8080/v1/models: Connection refused` | No server on that port. Start it (`strata launch ... --port 8080`, `ollama serve`) or point `--base-url` / `llm.base_url` at the port it uses. |
-| `Model 'x' is not served by ...` / `Ollama model 'x' is not pulled` | Leave `llm.model` blank for Strata/OpenAI to use the first served model, or `ollama pull x`. |
+| `Model 'x' is not served by ...` / `Ollama model 'x' is not pulled` | Set `llm.model` to one of the served models (blank works when the server serves exactly one), or `ollama pull x`. |
 | `llm.context_window is 131072 but ... reports 32768 tokens per request` | The server gives each parallel slot a share of `--context`. Prompts are sized for the smaller number; relaunch with fewer `--parallel` slots or a larger `--context` for more context per call. |
 | `Cannot create output.reports_dir /mnt/nvme/...` | The example config's paths are for the dedicated box. Use `--workdir ./scan-out` (or `workdir:` in the config). |
 | `Fuzzing: OFF - ... libFuzzer` | `sudo apt install clang libclang-rt-dev` (or `libclang-rt-<N>-dev` for your clang version); `--check` repeats the test. |

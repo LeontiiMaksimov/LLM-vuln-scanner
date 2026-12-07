@@ -216,8 +216,12 @@ one client and its concurrency limit.
 In the previous version a failed model call was stored as an empty
 result, so an endpoint outage silently became "this code is clean".
 Now a failed call is distinguishable (`call_failed`), the function is
-marked `error` and retried on `--resume`, and after four consecutive
-transport failures the scan stops with a report and exit code 7.
+marked `error` and retried on `--resume`. After four consecutive calls
+that got nothing from the server (refused, 502/503/504, timeouts, other
+HTTP errors) the endpoint is health-checked: if it stays down for
+`llm.outage_grace_seconds` the scan stops with a report and exit code 7;
+if it answers, the scan continues unless 24 calls in a row fail. A blip
+costs nothing, a dead server costs minutes, not hours.
 
 ### Functions, groups, lenses
 
@@ -329,7 +333,9 @@ interrupted on day three. So:
 - `--resume` continues: completed items are kept, interrupted and failed
   ones are reset (their unjudged partial findings are dropped and
   regenerated so they pass through the normal pipeline), fuzz targets
-  keep their corpora, variant work is rebuilt from the database.
+  keep their corpora (targets left in `error` are rebuilt and retried),
+  variant work is rebuilt from the database. A function that finished
+  with one failed lens reruns only that lens (`function_lens_progress`).
 - Starting without `--resume` moves an existing database aside instead
   of deleting it.
 - A progress line every `logging.progress_interval_seconds`, mirrored in

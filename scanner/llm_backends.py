@@ -77,7 +77,42 @@ class BackendError(Exception):
 
 
 class BackendUnavailable(BackendError):
-    """The server could not be reached at all (refused, DNS, timeout)."""
+    """
+    The model server could not be reached: connection refused or reset,
+    DNS failure, or a gateway in front of it answering 502/503/504.
+    """
+
+
+class BackendTimeout(BackendUnavailable):
+    """
+    The server accepted the request but did not answer within
+    llm.request_timeout_seconds. Unlike a refused connection this does
+    not mean it is down: it may be busy or the request may be very long.
+    """
+
+
+class ContextOverflow(BackendError):
+    """The server rejected the request as larger than its context window."""
+
+
+# HTTP statuses that mean "nothing is serving behind this address right
+# now", typically from a proxy or load balancer in front of the model.
+_GATEWAY_STATUSES = (502, 503, 504)
+
+# How servers word "the prompt does not fit": llama.cpp ("exceeds the
+# available context size", "n_ctx"), vLLM/OpenAI ("maximum context
+# length", "reduce the length"), others ("prompt is too long", "too many
+# tokens"). Matched case-insensitively against the error body.
+_OVERFLOW_TEXT = re.compile(
+    r'context (?:size|length|window)|maximum context|n_ctx|'
+    r'too (?:long|many tokens)|exceeds? (?:the )?(?:available |max)|'
+    r'reduce the length|input is too large|prompt.{0,40}too (?:long|large)',
+    re.IGNORECASE)
+
+
+def is_context_overflow(status: Optional[int], body: str) -> bool:
+    """True if an error response says the request exceeded the window."""
+    return status in (400, 413, 422, 500) and bool(_OVERFLOW_TEXT.search(body or ""))
 
 
 _THINK_BLOCK = re.compile(r'^\s*<think>(.*?)</think>\s*', re.DOTALL)
@@ -205,6 +240,10 @@ class OllamaBackend(LLMBackend):
             kwargs["think"] = self.config.think
         try:
             response = client.chat(**kwargs)
+        except TimeoutError as e:
+            raise BackendTimeout(
+                f"Ollama at {self.config.host} did not answer within "
+                f"{self.config.request_timeout_seconds}s: {e}") from e
         except (ConnectionError, OSError) as e:
             raise BackendUnavailable(
                 f"Cannot reach Ollama at {self.config.host}: {e}"
@@ -212,11 +251,26 @@ class OllamaBackend(LLMBackend):
         except Exception as e:
             # httpx transport errors are not OSError subclasses; classify
             # them by name so the dependency stays optional here.
-            if type(e).__name__ in ("ConnectError", "ConnectTimeout",
-                                    "ReadTimeout", "RemoteProtocolError"):
+            kind = type(e).__name__
+            if kind in ("ReadTimeout", "WriteTimeout", "PoolTimeout"):
+                raise BackendTimeout(
+                    f"Ollama at {self.config.host} did not answer within "
+                    f"{self.config.request_timeout_seconds}s: {e!r}") from e
+            if kind in ("ConnectError", "ConnectTimeout", "RemoteProtocolError",
+                        "ReadError"):
                 raise BackendUnavailable(
                     f"Cannot reach Ollama at {self.config.host}: {e!r}"
                 ) from e
+            status = getattr(e, "status_code", None)
+            text = str(getattr(e, "error", "") or e)
+            if status in _GATEWAY_STATUSES:
+                raise BackendUnavailable(
+                    f"Ollama at {self.config.host} answered HTTP {status}: "
+                    f"{text[:300]}", status=status, body=text) from e
+            if isinstance(status, int):
+                raise BackendError(
+                    f"Ollama at {self.config.host} answered HTTP {status}: "
+                    f"{text[:300]}", status=status, body=text) from e
             raise
         message = response.message
         return ChatResult(
@@ -313,11 +367,19 @@ class OpenAICompatBackend(LLMBackend):
                     "variable holding the key."
                     if not api_key else " The configured API key was rejected."
                 )
-            raise BackendError(
+            error = (BackendUnavailable if e.code in _GATEWAY_STATUSES
+                     else BackendError)
+            raise error(
                 f"{method} {url} -> HTTP {e.code}: {body[:300]}{hint}",
                 status=e.code, body=body,
             ) from e
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        except TimeoutError as e:
+            # Raised while waiting for the answer (a connect timeout
+            # arrives wrapped in URLError, below).
+            raise BackendTimeout(
+                f"{url} did not answer within "
+                f"{timeout or self.config.request_timeout_seconds}s") from e
+        except (urllib.error.URLError, ConnectionError, OSError) as e:
             raise BackendUnavailable(f"Cannot reach {url}: {e}") from e
         try:
             data = json.loads(raw)
@@ -361,6 +423,12 @@ class OpenAICompatBackend(LLMBackend):
                     "POST", f"{self.api_root}/chat/completions", payload
                 )
             except BackendError as e:
+                if isinstance(e, BackendUnavailable):
+                    raise
+                if is_context_overflow(e.status, e.body):
+                    # Not a field the server does not know: retrying
+                    # without JSON mode would only fail the same way.
+                    raise ContextOverflow(str(e), status=e.status, body=e.body) from e
                 if e.status not in self._REJECTED_FIELD_STATUSES:
                     raise
                 body = e.body.lower()
@@ -458,17 +526,35 @@ class OpenAICompatBackend(LLMBackend):
                     f"{self.api_root}/models lists no models and llm.model "
                     f"is blank. Set llm.model to the name your server expects."
                 )
-            self.model = available[0]
-            if len(available) > 1:
-                logger.info(
-                    "llm.model is blank; using the first of %d served "
-                    "models: %s", len(available), self.model,
+            chat_models = [m for m in available if not _looks_like_embedding_model(m)]
+            if len(chat_models) > 1:
+                # Guessing could pick a draft, a reranker or another model
+                # entirely, and a whole scan would run on it.
+                raise BackendError(
+                    f"llm.model is blank and {self.api_root} serves "
+                    f"{len(available)} models: {available}. Set llm.model "
+                    f"(or --model) to the one to scan with."
                 )
+            if not chat_models:
+                raise BackendError(
+                    f"llm.model is blank and every model {self.api_root} "
+                    f"serves looks like an embedding model: {available}. "
+                    f"Set llm.model to a chat model."
+                )
+            self.model = chat_models[0]
+            if len(available) == 1:
+                logger.info("llm.model is blank; using %s, the only model "
+                            "served by %s.", self.model, self.api_root)
+            else:
+                logger.warning(
+                    "llm.model is blank; using %s, the only chat model "
+                    "served by %s (also served: %s).", self.model,
+                    self.api_root, [m for m in available if m != self.model])
         elif available and self.model not in available:
             raise BackendError(
                 f"Model {self.model!r} is not served by {self.api_root}. "
                 f"Served models: {available}. Set llm.model to one of "
-                f"them, or leave it blank to use the first."
+                f"them (blank works when the server serves exactly one)."
             )
         return self.model
 
@@ -502,6 +588,16 @@ class OpenAICompatBackend(LLMBackend):
                     )
                 self._context_window = probed or FALLBACK_CONTEXT_WINDOW
         return self._context_window
+
+    def probe_parallel_slots(self) -> Optional[int]:
+        """Requests the server processes at once, if it says (llama.cpp
+        and derivatives report `total_slots` in /props)."""
+        try:
+            props = self._request("GET", f"{self.server_root}/props", timeout=5)
+        except BackendError:
+            return None
+        slots = props.get("total_slots")
+        return slots if isinstance(slots, int) and slots > 0 else None
 
     def probe_context_window(self) -> Optional[int]:
         """
@@ -537,6 +633,10 @@ class OpenAICompatBackend(LLMBackend):
         except BackendError:
             pass
         return None
+
+
+def _looks_like_embedding_model(name: str) -> bool:
+    return bool(re.search(r'embed|rerank|bge-|e5-|minilm|nomic-bert', name, re.IGNORECASE))
 
 
 # ─── Factory + preflight ─────────────────────────────────────
@@ -613,6 +713,22 @@ def check_endpoint(config: LLMConfig) -> tuple[list[str], list[str]]:
                 f"Relaunch with a larger --context or fewer --parallel "
                 f"slots if you want more context per call."
             )
+        slots = backend.probe_parallel_slots()
+        if slots and config.max_concurrent_requests > slots:
+            warnings.append(
+                f"llm.max_concurrent_requests is {config.max_concurrent_requests} "
+                f"but {backend.api_root} processes {slots} request(s) at a "
+                f"time. The rest wait in the server's queue, and their "
+                f"llm.request_timeout_seconds runs while they wait: long "
+                f"prompts then time out for no fault of their own. Set "
+                f"max_concurrent_requests to {slots}, or relaunch the server "
+                f"with more parallel slots.")
+        elif slots and config.max_concurrent_requests < slots:
+            warnings.append(
+                f"{backend.api_root} has {slots} parallel slots but "
+                f"llm.max_concurrent_requests is {config.max_concurrent_requests}: "
+                f"{slots - config.max_concurrent_requests} slot(s) stay idle. "
+                f"Raise it to {slots} for throughput.")
         if not config.context_window and probed is None:
             warnings.append(
                 f"{backend.api_root} does not report its context window "

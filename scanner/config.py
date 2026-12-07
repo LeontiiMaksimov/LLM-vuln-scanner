@@ -116,7 +116,7 @@ class LLMConfig:
     # Blank = the backend's documented default (see DEFAULT_BASE_URLS).
     base_url: str = ""
     # Model name. For ollama: the tag to use (must be pulled). For
-    # openai/strata: leave blank to use the first model the server
+    # openai/strata: leave blank to use the one model the server
     # reports on GET /v1/models.
     model: str = "batiai/gemma4-31b:q6"
     # Name of an environment variable holding the API key (optional on
@@ -143,6 +143,10 @@ class LLMConfig:
     max_concurrent_requests: int = 3
     retry_backoff_seconds: list[int] = field(default_factory=lambda: [2, 5, 15])
     request_timeout_seconds: int = 300
+    # When calls keep failing and the endpoint stops answering health
+    # checks, wait this long for it to come back (a restart, a blip)
+    # before stopping the scan with exit code 7.
+    outage_grace_seconds: int = 300
     # Keep model loaded in VRAM between requests (Ollama-specific).
     # Without this, Ollama unloads after 5min idle, causing huge cold starts.
     keep_alive: str = "24h"

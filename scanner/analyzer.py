@@ -498,7 +498,25 @@ class AnalysisEngine:
         new_ids: list[int] = []
         failed_lenses: list[str] = []
 
+        # Lenses that already ran in an earlier attempt at this function
+        # (one whose other lens failed): not run again. Their findings
+        # are kept and shown to the remaining lenses as already reported.
+        done_lenses = {r[0] for r in db.execute(
+            "SELECT lens FROM function_lens_progress WHERE function_id = ?",
+            (func_id,))}
+        if done_lenses:
+            for lens, cwe, severity, description in db.execute(
+                    "SELECT lens, cwe, severity, description FROM llm_findings "
+                    "WHERE function_id = ? AND origin = 'llm' AND pass_number = 4",
+                    (func_id,)).fetchall():
+                if lens in done_lenses:
+                    findings_so_far.append({'lens': lens, 'cwe_id': cwe,
+                                            'severity': severity,
+                                            'description': description or ''})
+
         for lens_name in lenses:
+            if lens_name in done_lenses:
+                continue
             try:
                 lens_prompt = get_lens_prompt(lens_name)
             except ValueError as e:
@@ -539,6 +557,10 @@ class AnalysisEngine:
                 function_id=func_id, group_id=None, result=result,
                 code_shown=func['body'],
             )
+            db.execute(
+                "INSERT OR IGNORE INTO function_lens_progress (function_id, lens) "
+                "VALUES (?, ?)", (func_id, lens_name))
+            db.commit()
             for f in result.get('findings', []) or []:
                 if isinstance(f, dict):
                     f_with_lens = dict(f)
@@ -558,6 +580,8 @@ class AnalysisEngine:
         else:
             db.execute(
                 "UPDATE functions SET scan_status='complete' WHERE id=?", (func_id,))
+            db.execute("DELETE FROM function_lens_progress WHERE function_id = ?",
+                       (func_id,))
         db.commit()
         self.stats['functions_analyzed'] += 1
         await self._after_findings(new_ids)

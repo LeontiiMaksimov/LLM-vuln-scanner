@@ -71,7 +71,7 @@ def function_id(db: sqlite3.Connection, name: str) -> int:
 def llm_config(server: FakeLLMServer, **overrides):
     from scanner.config import LLMConfig
     settings = dict(backend="openai", base_url=server.base_url, model="",
-                    retry_backoff_seconds=[0, 0, 0])
+                    retry_backoff_seconds=[0, 0, 0], outage_grace_seconds=0)
     settings.update(overrides)
     return LLMConfig(**settings)
 
@@ -240,11 +240,22 @@ class TestConfigCompatibility(unittest.TestCase):
 
 class TestOpenAICompatBackend(unittest.TestCase):
 
+    def test_a_blank_model_is_never_a_guess(self):
+        """Several served models: refuse rather than scan with the first
+        (it may be a draft, a reranker or an embedding model)."""
+        from scanner.llm_backends import BackendError, create_backend
+        with FakeLLMServer(models=("qwen-a", "qwen-b")) as server:
+            with self.assertRaises(BackendError) as ctx:
+                create_backend(llm_config(server)).resolve_model()
+            self.assertIn("qwen-a", str(ctx.exception))
+            self.assertIn("llm.model", str(ctx.exception))
+
     def test_model_discovery_and_chat(self):
         from scanner.llm_backends import create_backend
-        with FakeLLMServer(lambda r: "hello", models=("qwen-test", "other")) as server:
+        with FakeLLMServer(lambda r: "hello", models=("nomic-embed-text", "qwen-test")) as server:
             backend = create_backend(llm_config(server))
-            self.assertEqual(backend.resolve_model(), "qwen-test")
+            with self.assertLogs("scanner.llm_backends", level="WARNING"):
+                self.assertEqual(backend.resolve_model(), "qwen-test")
             result = backend.chat([{"role": "user", "content": "hi"}],
                                   temperature=0.1, top_p=0.9, max_tokens=50,
                                   want_json=False)
@@ -334,6 +345,18 @@ class TestOpenAICompatBackend(unittest.TestCase):
             errors, warnings = check_endpoint(config)
             self.assertEqual(errors, [])
             self.assertTrue(any("32768 tokens per request" in w for w in warnings), warnings)
+
+    def test_more_concurrent_requests_than_server_slots_is_flagged(self):
+        """Requests beyond the server's slots queue there with their
+        timeout running: a cause of spurious timeouts on long prompts."""
+        from scanner.llm_backends import check_endpoint
+        with FakeLLMServer(parallel_slots=2) as server:
+            errors, warnings = check_endpoint(llm_config(server, max_concurrent_requests=4))
+            self.assertEqual(errors, [])
+            self.assertTrue(any("processes 2 request(s) at a time" in w
+                                for w in warnings), warnings)
+            _, warnings = check_endpoint(llm_config(server, max_concurrent_requests=2))
+            self.assertFalse(any("slot" in w for w in warnings), warnings)
 
     def test_api_key_from_environment(self):
         from scanner.llm_backends import BackendError, create_backend
@@ -497,6 +520,119 @@ class TestLLMClient(unittest.TestCase):
 
             with self.assertLogs("scanner.llm_client", level="WARNING"):
                 self.assertEqual(asyncio.run(run()), [True] * 6)
+
+    def test_a_dead_backend_behind_a_proxy_stops_the_scan(self):
+        """502/503 from a gateway is a dead server, not a model error: it
+        must stop the scan, not mark every function 'error' for hours."""
+        from scanner.llm_backends import BackendUnavailable
+        from scanner.llm_client import LLMUnavailableError
+
+        def bad_gateway(request):
+            raise HTTPFailure(502, "Bad Gateway")
+
+        with FakeLLMServer(bad_gateway) as server:
+            client = self.client(server)
+
+            def probe_fails():
+                raise BackendUnavailable("502 Bad Gateway", status=502)
+            client.backend.list_models = probe_fails
+
+            async def run():
+                for call in range(1, 10):
+                    try:
+                        await client.analyze("s", "u")
+                    except LLMUnavailableError:
+                        return call
+            with self.assertLogs("scanner.llm_client", level="WARNING"):
+                self.assertEqual(asyncio.run(run()), client.UNAVAILABLE_THRESHOLD)
+
+    def test_slow_calls_on_a_live_server_do_not_stop_the_scan(self):
+        """Timeouts while the server answers health checks are failed
+        items (retried by --resume), not an outage - up to a limit."""
+        from scanner.llm_backends import BackendTimeout
+        from scanner.llm_client import LLMUnavailableError, call_failed
+        with FakeLLMServer() as server:
+            client = self.client(server)
+            client.SYSTEMIC_FAILURE_LIMIT = 10
+
+            def too_slow(*args, **kwargs):
+                raise BackendTimeout("did not answer within 300s")
+            client.backend.chat = too_slow
+
+            async def run():
+                outcomes = []
+                for _ in range(12):
+                    try:
+                        outcomes.append(call_failed(await client.analyze("s", "u")))
+                    except LLMUnavailableError:
+                        outcomes.append("stopped")
+                        break
+                return outcomes
+            with self.assertLogs("scanner.llm_client", level="WARNING"):
+                outcomes = asyncio.run(run())
+        # Four timeouts no longer end the scan; a run of them does.
+        self.assertTrue(all(o is True for o in outcomes[:-1]), outcomes)
+        self.assertGreater(len(outcomes), client.UNAVAILABLE_THRESHOLD)
+        self.assertEqual(outcomes[-1], "stopped")
+
+    def test_an_outage_shorter_than_the_grace_period_is_survived(self):
+        from scanner.llm_client import call_failed
+        state = {"down": True, "probes": 0}
+
+        def script(request):
+            if state["down"]:
+                raise HTTPFailure(503, "Service Unavailable")
+            return '{"findings": []}'
+
+        with FakeLLMServer(script) as server:
+            client = self.client(server, outage_grace_seconds=30)
+            client.PROBE_INTERVAL_SECONDS = 0.01
+            real_list = client.backend.list_models
+
+            def probe():
+                state["probes"] += 1
+                if state["probes"] < 3:
+                    raise OSError("connection refused")
+                state["down"] = False         # the server is back
+                return real_list()
+            client.backend.list_models = probe
+
+            async def run():
+                return [call_failed(await client.analyze("s", "u")) for _ in range(5)]
+            with self.assertLogs("scanner.llm_client", level="WARNING"):
+                outcomes = asyncio.run(run())
+        # Three items failed during the outage; the fourth, which found
+        # the server down, was retried once it came back.
+        self.assertEqual(outcomes, [True, True, True, False, False])
+
+    def test_a_prompt_the_server_rejects_as_too_long_is_shrunk(self):
+        from scanner.llm_client import call_failed
+
+        def script(request):
+            if len(request["messages"][-1]["content"]) > 20000:
+                raise HTTPFailure(400, "the request exceeds the available context size, "
+                                       "try increasing it")
+            return '{"findings": []}'
+
+        prompt = ("## Surrounding Context\n```c\n" + "int ctx_line;\n" * 3000 + "```\n"
+                  "\n## Target Function\nFile: `a.c`\n"
+                  "## Function Body\n```c\nint target(void) { return 1; }\n```\n"
+                  "## Your Task\nFind bugs.")
+        with FakeLLMServer(script) as server:
+            client = self.client(server)
+            result = self.analyze(client, user_prompt=prompt)
+            self.assertFalse(call_failed(result))
+            # Every retry is shorter than the one before (no JSON-mode
+            # fallback resending the same prompt), and it took few.
+            sizes = [len(r["messages"][-1]["content"]) for r in server.requests]
+            self.assertLessEqual(len(sizes), 3, sizes)
+            self.assertEqual(sizes, sorted(sizes, reverse=True))
+            self.assertEqual(len(set(sizes)), len(sizes), sizes)
+            shrunk = server.requests[-1]["messages"][-1]["content"]
+            self.assertLess(len(shrunk), 20000)
+            self.assertIn("int target(void)", shrunk)
+            self.assertIn("ctx_line", shrunk)          # context cut, not dropped
+            self.assertIn("## Your Task", shrunk)
 
     def test_raw_mode_returns_text(self):
         with FakeLLMServer(lambda r: "```c\nint x;\n```") as server:
@@ -1093,6 +1229,40 @@ class TestAnalysisFailures(unittest.TestCase):
             "SELECT scan_status, error_message FROM functions WHERE id = ?", (fid,)).fetchone()
         self.assertEqual(status, "error")
         self.assertIn("memory_safety", message)
+
+    def test_resume_runs_only_the_lens_that_failed(self):
+        from scanner.db import reset_interrupted_work
+        from tests.fake_llm import lens_of
+        finding = ('{"findings": [{"cwe_id": "CWE-787", "severity": "HIGH", '
+                   '"description": "overflow", "vulnerable_code": "memcpy", '
+                   '"confidence": 0.9}]}')
+        broken = {"on": True}
+
+        def reply(request):
+            if lens_of(request) == "input_validation" and broken["on"]:
+                return "not json, ever"
+            return finding if lens_of(request) == "memory_safety" else '{"findings": []}'
+
+        with FakeLLMServer(reply) as server:
+            db, engine = self.engine(server)
+            fid = function_id(db, "vp_parse_name")
+            with self.assertLogs("scanner.llm_client", level="ERROR"):
+                asyncio.run(engine._analyze_function(fid))
+            self.assertEqual(db.execute("SELECT scan_status FROM functions WHERE id = ?",
+                                        (fid,)).fetchone()[0], "error")
+            reset_interrupted_work(db)
+            broken["on"] = False
+            before = len(server.requests)
+            asyncio.run(engine._analyze_function(fid))
+            lenses = [lens_of(r) for r in server.requests[before:]]
+        self.assertEqual(lenses, ["input_validation"])
+        self.assertEqual(db.execute("SELECT scan_status FROM functions WHERE id = ?",
+                                    (fid,)).fetchone()[0], "complete")
+        # The first lens's finding survived the reset and was not duplicated.
+        self.assertEqual(db.execute(
+            "SELECT COUNT(*) FROM llm_findings WHERE function_id = ?", (fid,)).fetchone()[0], 1)
+        self.assertEqual(db.execute(
+            "SELECT COUNT(*) FROM function_lens_progress").fetchone()[0], 0)
 
     def test_an_unexpected_error_on_one_item_does_not_end_the_scan(self):
         with FakeLLMServer(lambda r: '{"findings": []}') as server:

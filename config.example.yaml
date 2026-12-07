@@ -65,8 +65,9 @@ llm:
   # --base-url on the command line overrides this.
   base_url: "http://127.0.0.1:8080/v1"
 
-  # Model name. Blank = use the first model the server lists on
-  # GET /v1/models (right for a single-model Strata server).
+  # Model name. Blank = use the model the server lists on GET /v1/models
+  # (right for a single-model Strata server). A server that lists more
+  # than one (embedding models aside) is refused until you name one.
   model: ""
 
   # Context window you launched the server with, in tokens. Prompt
@@ -125,8 +126,17 @@ llm:
   retry_backoff_seconds: [2, 5, 15]
 
   # Per-request timeout (seconds). Large prompts on a local model are
-  # slow; a timeout counts as a failed attempt and is retried.
+  # slow; a timeout counts as a failed attempt and is retried (once as
+  # sent, then with a smaller prompt). Keep max_concurrent_requests at
+  # the server's parallel slots: a request queued behind others is
+  # timed from when it was sent.
   request_timeout_seconds: 600
+
+  # When calls keep failing and the server stops answering health
+  # checks, wait this long (seconds) for it to come back before stopping
+  # the scan (exit code 7, resumable). A server that answers health
+  # checks but fails every call stops the scan after 24 such calls.
+  outage_grace_seconds: 300
 
   # Optional per-role routing. Roles: analysis, judge, harness,
   # crash_triage. Anything not listed uses the settings above. Use it

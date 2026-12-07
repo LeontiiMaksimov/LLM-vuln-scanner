@@ -47,6 +47,7 @@ class FakeLLMServer:
     Options:
         models                  names listed by /v1/models and /api/tags
         context_window          reported by /props; None = /props is a 404
+        parallel_slots          reported by /props as total_slots (0 = not reported)
         supports_response_format  False: any request carrying
                                 response_format gets HTTP 400
         require_max_completion_tokens  True: "max_tokens" is rejected the
@@ -64,8 +65,10 @@ class FakeLLMServer:
         require_max_completion_tokens: bool = False,
         reasoning: str = "",
         api_key: str = "",
+        parallel_slots: int = 0,
     ):
         self.script = script or (lambda request: '{"findings": []}')
+        self.parallel_slots = parallel_slots
         self.models = models
         self.context_window = context_window
         self.supports_response_format = supports_response_format
@@ -157,8 +160,11 @@ class FakeLLMServer:
                     return self._send(200, {"object": "list", "data": [
                         {"id": name, "object": "model"} for name in server.models]})
                 if self.path == "/props" and server.context_window:
-                    return self._send(200, {"default_generation_settings": {
-                        "n_ctx": server.context_window}})
+                    props = {"default_generation_settings": {
+                        "n_ctx": server.context_window}}
+                    if server.parallel_slots:
+                        props["total_slots"] = server.parallel_slots
+                    return self._send(200, props)
                 if self.path == "/api/tags":
                     return self._send(200, {"models": [
                         {"name": name, "model": name} for name in server.models]})

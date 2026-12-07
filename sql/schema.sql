@@ -285,6 +285,15 @@ CREATE TABLE IF NOT EXISTS variant_tasks (
     PRIMARY KEY (origin_finding_id, function_id)
 );
 
+-- Lenses that have run on a function whose analysis is not complete yet
+-- (another lens's model call failed). --resume runs only the missing
+-- lenses; the rows go when the function completes.
+CREATE TABLE IF NOT EXISTS function_lens_progress (
+    function_id         INTEGER NOT NULL REFERENCES functions(id) ON DELETE CASCADE,
+    lens                TEXT NOT NULL,
+    PRIMARY KEY (function_id, lens)
+);
+
 -- ------------------------------------------------------------
 
 -- Checkpoints for crash recovery.

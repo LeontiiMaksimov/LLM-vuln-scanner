@@ -103,6 +103,7 @@ class EndToEndCase(unittest.TestCase):
                 "base_url": base_url or self.server.base_url,
                 "max_concurrent_requests": 4,
                 "retry_backoff_seconds": [0, 0, 0],
+                "outage_grace_seconds": 0,
             },
             "passes": {
                 "individual_analysis": {
