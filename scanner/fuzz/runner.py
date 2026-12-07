@@ -59,7 +59,7 @@ class SliceResult:
     features: int = 0
     executions: int = 0
     new_features: int = 0            # growth within this slice
-    artifacts: list[str] = field(default_factory=list)   # new crash inputs
+    artifacts: list[str] = field(default_factory=list)   # unprocessed crash inputs
     plateaued: bool = False
     saturated: bool = False
     failed: bool = False             # the fuzzer did not run at all
@@ -101,7 +101,6 @@ class FuzzRunner:
         """
         for sub in ("corpus", "seeds", "artifacts"):
             self.sandbox.make_writable_dir(os.path.join(work_dir, sub))
-        before = set(os.listdir(os.path.join(work_dir, "artifacts")))
 
         argv = [
             "./fuzzer",
@@ -160,10 +159,14 @@ class FuzzRunner:
             # Ran its whole (short) slice without finding anything new.
             result.plateaued = True
 
+        # Every crash input in artifacts/, not only this slice's: the lane
+        # removes or moves each one it has processed, so anything older
+        # was left by an interrupted run or a failed attempt and must not
+        # be skipped for good.
         after = os.listdir(os.path.join(work_dir, "artifacts"))
         result.artifacts = sorted(
             os.path.join(work_dir, "artifacts", name) for name in after
-            if name not in before and name.startswith(ARTIFACT_PREFIXES)
+            if name.startswith(ARTIFACT_PREFIXES)
         )
         return result
 

@@ -149,7 +149,24 @@ def reset_interrupted_work(db: sqlite3.Connection) -> dict:
         "DELETE FROM variant_tasks WHERE status != 'complete'"
     ).rowcount
     # Crashes whose processing was cut short would otherwise be taken
-    # for duplicates when found again, and never reported.
+    # for duplicates when found again, and never reported. Their input
+    # had already been moved out of the target's artifacts/ directory;
+    # put it back there, where the fuzzing lane picks up unprocessed
+    # inputs, so the crash is processed again rather than lost.
+    for crash_id, stack_hash, reproducer, work_dir in db.execute(
+        "SELECT c.id, c.stack_hash, c.reproducer_path, t.work_dir "
+        "FROM fuzz_crashes c JOIN fuzz_targets t ON c.target_id = t.id "
+        "WHERE c.status = 'new'"
+    ).fetchall():
+        if not reproducer or not work_dir or not os.path.isfile(reproducer):
+            continue
+        artifacts = os.path.join(work_dir, "artifacts")
+        try:
+            os.makedirs(artifacts, exist_ok=True)
+            shutil.copyfile(reproducer, os.path.join(
+                artifacts, f"crash-resumed-{stack_hash}"))
+        except OSError:
+            pass
     stats['fuzz_crashes'] = db.execute(
         "DELETE FROM fuzz_crashes WHERE status = 'new'"
     ).rowcount

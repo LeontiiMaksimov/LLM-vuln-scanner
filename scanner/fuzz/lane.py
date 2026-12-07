@@ -55,6 +55,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import time
@@ -74,9 +75,9 @@ from scanner.fuzz.harness import (
     harness_assets, harvest_dictionary, parse_harness_response,
     pick_candidates, read_dictionary_files, write_dictionary, decode_token,
 )
-from scanner.fuzz.runner import FuzzRunner
+from scanner.fuzz.runner import ARTIFACT_PREFIXES, FuzzRunner
 from scanner.fuzz.sanitizer import (
-    RESOURCE_BUG_TYPES, SanitizerReport, classify, classify_frames, describe,
+    NON_FAULT_BUG_TYPES, RESOURCE_BUG_TYPES, SanitizerReport, classify, classify_frames, describe,
     relative_frame_file, rule_triage, stack_hash,
 )
 from scanner.fuzz.toolchain import FuzzCapabilities, runtime_environment
@@ -103,6 +104,10 @@ FUZZABLE_FAMILIES = (
 # At most this many new crash inputs are examined per slice; a saturated
 # target can write hundreds, all the same bug.
 MAX_ARTIFACTS_PER_SLICE = 40
+
+# A stack that did not reproduce reliably is examined again when it
+# turns up again, at most this many times in all.
+MAX_FLAKY_RETRIES = 3
 
 # Statuses in which a target has a usable binary.
 _BUILT = ("ready", "plateau", "saturated", "exhausted")
@@ -143,6 +148,11 @@ class FuzzLane:
         self._preparing = 0
         self._max_preparing = max(1, min(2, self.cfg.effective_workers))
         self._seed_jobs: dict[int, list[int]] = {}      # target id -> finding ids
+        # Built targets with crash inputs on disk that were never
+        # processed (an interrupted scan, a processing error): each gets
+        # one job that runs them through the normal crash pipeline.
+        self._artifact_jobs: set[int] = set()
+        self._startup_task: Optional[asyncio.Task] = None
         # Stack hashes of crashes being processed right now (see
         # _is_duplicate_stack).
         self._stacks_in_flight: set[str] = set()
@@ -172,6 +182,7 @@ class FuzzLane:
         self.sandbox.make_writable_dir(self.scratch)
         self.sandbox.make_writable_dir(os.path.join(self.scratch, "targets"))
         self._plan_targets()
+        self._find_leftover_crash_inputs()
         self._startup_task = asyncio.create_task(self._startup())
         for index in range(self.cfg.effective_workers):
             self._workers.append(asyncio.create_task(self._worker(index)))
@@ -229,10 +240,15 @@ class FuzzLane:
         """Stop now: cancel workers, which kills their subprocesses."""
         self._stop = True
         self._wake.set()
-        for task in self._workers:
+        tasks = list(self._workers)
+        if self._startup_task is not None and not self._startup_task.done():
+            # A recipe build may still be running; its subprocess dies
+            # with the task (Sandbox.run kills the process group).
+            tasks.append(self._startup_task)
+        for task in tasks:
             task.cancel()
-        if self._workers:
-            await asyncio.gather(*self._workers, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._workers = []
         self.db.execute(
             "UPDATE fuzz_targets SET status = 'ready' WHERE status = 'running'")
@@ -265,7 +281,14 @@ class FuzzLane:
         unique), so a resumed scan keeps its targets and their progress.
         """
         if self.cfg.use_existing_harnesses:
+            scratch = os.path.realpath(self.scratch).rstrip('/') + '/'
             for harness in discover_existing_harnesses(self.repo_root):
+                if os.path.realpath(os.path.join(self.repo_root, harness.path)) \
+                        .startswith(scratch):
+                    # The scanner's own model-written harnesses, when the
+                    # scratch directory is inside the repository: they
+                    # must never be trusted as the project's harnesses.
+                    continue
                 name = "repo_" + _SAFE_NAME.sub('_', os.path.splitext(harness.path)[0])[-80:]
                 self._insert_target(
                     kind="existing", name=name, function_id=None,
@@ -396,6 +419,19 @@ class FuzzLane:
             if status and status[0] in _BUILT:
                 return self._take("seeds", target_id, peek)
 
+        # 1b. Crash inputs left unprocessed by an earlier run.
+        for target_id in sorted(self._artifact_jobs):
+            if target_id in self._running:
+                continue
+            status = self.db.execute(
+                "SELECT status FROM fuzz_targets WHERE id = ?", (target_id,)
+            ).fetchone()
+            if status and status[0] in _BUILT:
+                return self._take("artifacts", target_id, peek)
+            if status is None or status[0] not in ("pending", "building"):
+                # Not built and never going to be: nothing can run them.
+                self._artifact_jobs.discard(target_id)
+
         # 2. Build something, if a build slot is free.
         if self._preparing < self._max_preparing and not past_deadline:
             for target_id, kind in self.db.execute(
@@ -454,6 +490,8 @@ class FuzzLane:
                     await self._prepare(target_id)
                 elif kind == "seeds":
                     await self._run_hypothesis_seeds(target_id)
+                elif kind == "artifacts":
+                    await self._process_leftovers(target_id)
                 else:
                     await self._fuzz(target_id)
             except asyncio.CancelledError:
@@ -463,13 +501,18 @@ class FuzzLane:
                 # that need no model are scheduled.
                 self._llm_down = True
                 logger.warning("Fuzzing lane: model unavailable (%s)", e)
-                self._set_target(
-                    target_id, status="pending" if kind == "prepare" else "ready")
+                if kind == "prepare":
+                    self._set_target(target_id, status="pending")
+                elif kind == "fuzz":
+                    self._set_target(target_id, status="ready")
+                # A seeds job leaves the target's status alone: it may be
+                # plateau/exhausted and must not be revived by this.
             except Exception as e:
                 logger.exception("Fuzz job %s on target %s failed", kind, target_id)
-                self._set_target(
-                    target_id, status="error",
-                    error_message=f"{type(e).__name__}: {e}"[:500])
+                if kind in ("prepare", "fuzz"):
+                    self._set_target(
+                        target_id, status="error",
+                        error_message=f"{type(e).__name__}: {e}"[:500])
             finally:
                 self._running.discard(target_id)
                 if kind == "prepare":
@@ -894,6 +937,47 @@ class FuzzLane:
             if report.crashed:
                 await self._process_crash_input(target_id, path, origin=origin)
 
+    # ══ Job: leftover crash inputs ═══════════════════════════
+
+    @staticmethod
+    def _pending_artifacts(work_dir: str) -> list[str]:
+        directory = os.path.join(work_dir or "", "artifacts")
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return []
+        return sorted(os.path.join(directory, name) for name in names
+                      if name.startswith(ARTIFACT_PREFIXES))
+
+    def _find_leftover_crash_inputs(self) -> None:
+        """
+        Crash inputs still on disk from an earlier run: libFuzzer wrote
+        them, but the scan was interrupted (or processing failed) before
+        they were reproduced and recorded. Every processed input is
+        removed or moved, so whatever is left was never looked at.
+        """
+        for target_id, work_dir in self.db.execute(
+                "SELECT id, work_dir FROM fuzz_targets").fetchall():
+            if self._pending_artifacts(work_dir):
+                self._artifact_jobs.add(target_id)
+        if self._artifact_jobs:
+            logger.info("Fuzzing lane: %d target(s) have unprocessed crash "
+                        "inputs from an earlier run", len(self._artifact_jobs))
+
+    async def _process_leftovers(self, target_id: int) -> None:
+        self._artifact_jobs.discard(target_id)
+        target = self._target(target_id)
+        if not os.path.isfile(os.path.join(target["work_dir"], "fuzzer")):
+            # The binary is gone (scratch cleaned): rebuild, then run them.
+            self._set_target(target_id, status="pending")
+            self._artifact_jobs.add(target_id)
+            return
+        leftovers = self._pending_artifacts(target["work_dir"])
+        for artifact in await self._distinct_crash_inputs(target, leftovers):
+            if self._stop:
+                break
+            await self._process_crash_input(target_id, artifact, origin="fuzz")
+
     # ══ Job: fuzz ════════════════════════════════════════════
 
     async def _fuzz(self, target_id: int) -> None:
@@ -987,7 +1071,9 @@ class FuzzLane:
         ordered = sorted(artifacts, key=lambda p: (os.path.getsize(p), p))
         chosen: dict[str, str] = {}
         for index, artifact in enumerate(ordered):
-            if index >= MAX_ARTIFACTS_PER_SLICE or self._stop:
+            if self._stop:
+                break       # left on disk; picked up when the scan resumes
+            if index >= MAX_ARTIFACTS_PER_SLICE:
                 _remove(artifact)
                 continue
             _, report = await self.runner.run_input(target["work_dir"], artifact)
@@ -1001,27 +1087,53 @@ class FuzzLane:
                 self.stats["crashes_duplicate"] += 1
                 _remove(artifact)
                 continue
-            if self._is_duplicate_stack(digest):
+            if self._is_duplicate_stack(digest, target):
                 _remove(artifact)
                 continue
             chosen[digest] = artifact
         return list(chosen.values())
 
-    def _is_duplicate_stack(self, digest: str) -> bool:
+    def _is_duplicate_stack(self, digest: str, target: dict) -> bool:
         """
         True (and counted) if this stack is already recorded or is being
         processed right now by another target's job. Several harnesses
         often reach the same defect within seconds of each other, and
         the reproduce/minimise steps between "seen" and "stored" await.
+
+        A recorded stack does not end the matter when the earlier verdict
+        could be wrong or improved on, since a duplicate is dropped
+        without a trace:
+          * it was flaky: this occurrence may reproduce reliably;
+          * another target's harness was blamed for it: this harness may
+            reach the same target code legitimately;
+          * it was reported only as an executed check (harness validity
+            unknown) and this is the project's own harness, whose crash
+            needs no harness review.
         """
+        if digest in self._stacks_in_flight:
+            self.stats["crashes_duplicate"] += 1
+            return True
         known = self.db.execute(
-            "SELECT id FROM fuzz_crashes WHERE stack_hash = ?", (digest,)).fetchone()
-        if known is None and digest not in self._stacks_in_flight:
+            "SELECT id, status, target_id, triage_verdict FROM fuzz_crashes "
+            "WHERE stack_hash = ?", (digest,)).fetchone()
+        if known is None:
             return False
-        if known is not None:
-            self.db.execute(
-                "UPDATE fuzz_crashes SET duplicate_count = duplicate_count + 1 "
-                "WHERE id = ?", (known[0],))
+        _, status, known_target, verdict = known
+        if status == "flaky":
+            flaky_before = self.db.execute(
+                "SELECT COUNT(*) FROM fuzz_crashes WHERE status = 'flaky' AND "
+                "(stack_hash = ? OR stack_hash LIKE ? || '~%')",
+                (digest, digest)).fetchone()[0]
+            if flaky_before < MAX_FLAKY_RETRIES:
+                return False
+        if status == "harness_fault" and known_target != target["id"]:
+            return False
+        if status == "reproduced" and verdict != "target_bug" \
+                and target["kind"] == "existing" and known_target != target["id"]:
+            return False
+        self.db.execute(
+            "UPDATE fuzz_crashes SET duplicate_count = duplicate_count + 1 "
+            "WHERE id = ?", (known[0],))
         self.stats["crashes_duplicate"] += 1
         return True
 
@@ -1039,7 +1151,7 @@ class FuzzLane:
             raise
         except Exception:
             # One unprocessable input must not cost the target its other
-            # crashes or its fuzzing time. The input stays on disk.
+            # crashes or its fuzzing time.
             logger.exception("[fuzz] could not process crash input %s", input_path)
             # A half-recorded crash would make every later occurrence of
             # the same stack look like a duplicate.
@@ -1047,9 +1159,35 @@ class FuzzLane:
                 self.db.execute(
                     "DELETE FROM fuzz_crashes WHERE status = 'new' AND stack_hash = ?",
                     (digest,))
+                self._requeue_input(target_id, input_path, digest)
+            self.db.commit()
             return None
         finally:
             self._stacks_in_flight.difference_update(claimed)
+
+    def _requeue_input(self, target_id: int, input_path: str, digest: str) -> None:
+        """
+        After a processing failure, make sure the crashing input is still
+        somewhere it will be looked at again: the target's artifacts/
+        directory, which the next slice and a resumed scan examine. (By
+        the time of the failure it may already have been moved into
+        crashes/<hash>/.)
+        """
+        work_dir = self._target(target_id)["work_dir"]
+        artifacts = os.path.join(work_dir, "artifacts")
+        if os.path.dirname(os.path.abspath(input_path)) == os.path.abspath(artifacts) \
+                and os.path.isfile(input_path):
+            return
+        source = input_path if os.path.isfile(input_path) else \
+            os.path.join(work_dir, "crashes", digest, "input")
+        if not os.path.isfile(source):
+            return
+        try:
+            self.sandbox.make_writable_dir(artifacts)
+            shutil.copyfile(source, os.path.join(artifacts, f"crash-retry-{digest}"))
+            self.sandbox.give(artifacts)
+        except OSError:
+            logger.warning("[fuzz] could not keep crash input %s for a retry", source)
 
     async def _process_claimed_crash(self, target_id: int, input_path: str,
                                      origin: str, claimed: list[str]) -> Optional[int]:
@@ -1090,7 +1228,7 @@ class FuzzLane:
 
         # ── Dedup ────────────────────────────────────────────
         # Check and claim with no await in between.
-        if self._is_duplicate_stack(digest):
+        if self._is_duplicate_stack(digest, target):
             _remove(input_path)
             return None
         self._stacks_in_flight.add(digest)
@@ -1102,7 +1240,7 @@ class FuzzLane:
         reproducer = os.path.join(crash_dir, "input")
         shutil.copyfile(input_path, reproducer)
         self.sandbox.give(crash_dir)
-        if consistent and report.bug_type not in RESOURCE_BUG_TYPES:
+        if consistent and report.bug_type not in NON_FAULT_BUG_TYPES:
             minimized = os.path.join(crash_dir, "input.min")
             if await self.runner.minimize(work_dir, reproducer, minimized):
                 _, check = await self.runner.run_input(work_dir, minimized)
@@ -1117,9 +1255,10 @@ class FuzzLane:
         with open(os.path.join(crash_dir, "sanitizer.log"), "w") as f:
             f.write(report.raw)
 
-        env = " ".join(f"{k}={v}" for k, v in self.runner.env.items()
+        env = " ".join(f"{k}={shlex.quote(v)}" for k, v in self.runner.env.items()
                        if k in ("ASAN_OPTIONS", "UBSAN_OPTIONS"))
-        repro_command = f"cd {work_dir} && {env} ./fuzzer {reproducer}"
+        repro_command = (f"cd {shlex.quote(work_dir)} && {env} ./fuzzer "
+                         f"{shlex.quote(reproducer)}")
 
         top = report.top_target_frame()
         top_file = relative_frame_file(top, roots) if top else None
@@ -1128,6 +1267,12 @@ class FuzzLane:
         # when the fault is inside one; say where in the target it was.
         summary = describe(report) if top else (report.summary or describe(report))
 
+        # An earlier record of this stack that is being re-examined (see
+        # _is_duplicate_stack) keeps its history under a retired key; the
+        # stack hash itself now belongs to this occurrence.
+        self.db.execute(
+            "UPDATE fuzz_crashes SET stack_hash = stack_hash || '~' || id "
+            "WHERE stack_hash = ?", (digest,))
         cursor = self.db.execute(
             """
             INSERT INTO fuzz_crashes
@@ -1157,7 +1302,8 @@ class FuzzLane:
             logger.info("[fuzz] %s: %s reproduced only %d/%d times - not reported",
                         target["name"], report.bug_type, len(reports), runs)
             return crash_id
-        if report.bug_type in RESOURCE_BUG_TYPES and not self.cfg.report_timeouts_and_ooms:
+        if (report.bug_type in RESOURCE_BUG_TYPES and not self.cfg.report_timeouts_and_ooms) \
+                or (report.bug_type == "memory-leak" and not self.cfg.detect_leaks):
             self._close_crash(crash_id, "ignored")
             self.stats["crashes_ignored"] += 1
             return crash_id
@@ -1184,6 +1330,10 @@ class FuzzLane:
 
         # ── A reportable crash ───────────────────────────────
         tier = TIER_CRASH if verdict == "target_bug" else TIER_EXECUTED
+        if report.bug_type in NON_FAULT_BUG_TYPES:
+            # Reproducible, but a hang, an OOM or a leak is not the
+            # memory-safety evidence the top tier stands for.
+            tier = TIER_EXECUTED
         finding_id = self._store_crash_finding(
             crash_id, target, report, function_id, tier, verdict, reasoning,
             triaged_by, analysis, runs)

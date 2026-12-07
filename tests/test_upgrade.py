@@ -565,6 +565,9 @@ class TestEvidence(unittest.TestCase):
         self.assertEqual(cwe_family(None), "other")
         self.assertTrue(families_compatible(cwe_family("CWE-190"), cwe_family("CWE-125")))
         self.assertFalse(families_compatible(cwe_family("CWE-327"), cwe_family("CWE-125")))
+        # A leak, a hang or runaway recursion is no evidence of a use-after-free.
+        for crash_cwe in ("CWE-401", "CWE-835", "CWE-674"):
+            self.assertFalse(families_compatible(cwe_family("CWE-416"), cwe_family(crash_cwe)))
         self.assertEqual(cluster_key("a.c", "f", "CWE-120"), cluster_key("a.c", "f", "CWE-787"))
 
     def test_quote_check(self):
@@ -1085,6 +1088,36 @@ class TestSanitizerParsing(unittest.TestCase):
         self.assertEqual(verdict, "harness_bug")
         self.assertIn(rule, ("no_target_frame", "fault_in_harness"))
 
+    def test_bug_types_that_are_not_memory_corruption(self):
+        from scanner.fuzz.sanitizer import NON_FAULT_BUG_TYPES, classify
+        oom = ASAN_REPORT.replace(
+            "heap-buffer-overflow on address 0x5030000001b0 at pc",
+            "out of memory: allocator is trying to allocate 0x10000000000 bytes at pc")
+        report = self.parse(oom)
+        self.assertEqual(report.bug_type, "out-of-memory")
+        self.assertIn(report.bug_type, NON_FAULT_BUG_TYPES)
+        # UBSan pointer arithmetic is not an array index overflow.
+        for message, kind in (
+                ("pointer index expression with base 0x000000000010 overflowed",
+                 "pointer-overflow"),
+                ("applying non-zero offset 8 to null pointer", "pointer-overflow"),
+                ("index 8 out of bounds for type 'char[8]'", "index-out-of-bounds"),
+                ("member access within null pointer of type 'struct s'",
+                 "null-pointer-use")):
+            report = self.parse(UBSAN_REPORT.replace(
+                "index 8 out of bounds for type 'char[8]'", message))
+            self.assertEqual(report.bug_type, kind, message)
+        self.assertEqual(classify(self.parse(UBSAN_REPORT))[0], "CWE-129")
+
+    def test_unattributable_frames_above_the_harness_prove_nothing(self):
+        """A target frame with a relative debug path (a project build) is
+        "unknown", not absent: the crash must not be blamed on the harness."""
+        from scanner.fuzz.sanitizer import rule_triage
+        relative = ASAN_REPORT.replace("/src/repo/src/vp_parse.c", "src/vp_parse.c")
+        report = self.parse(relative)
+        self.assertEqual(report.frames[1].origin, "unknown")
+        self.assertIsNone(rule_triage(report))
+
     def test_unsymbolized_stack_proves_nothing(self):
         from scanner.fuzz.sanitizer import rule_triage
         raw = ("==2==ERROR: AddressSanitizer: SEGV on unknown address 0x0\n"
@@ -1372,6 +1405,134 @@ class TestCrashDeduplication(unittest.TestCase):
             self.lane._process_crash_input(target_id, path, origin="fuzz"))
         self.assertIsNotNone(result)
         self.assertEqual(len(self.crashes()), 1)
+
+    def process(self, target_id):
+        return asyncio.run(self.lane._process_crash_input(
+            target_id, self.inputs[target_id], origin="fuzz"))
+
+    def test_an_earlier_inconclusive_verdict_does_not_hide_a_crash(self):
+        """
+        A recorded stack only makes a new occurrence a duplicate when the
+        earlier verdict stands: a flaky first sighting, or a harness fault
+        blamed on another target's harness, must not swallow it.
+        """
+        first, second = self.inputs
+        for earlier_status in ("flaky", "harness_fault"):
+            with self.subTest(earlier=earlier_status):
+                self.db.execute("DELETE FROM llm_findings")
+                self.db.execute("DELETE FROM fuzz_crashes")
+                for target_id, path in self.inputs.items():
+                    with open(path, "wb") as f:
+                        f.write(b"AAAA")
+                self.assertIsNotNone(self.process(first))
+                self.db.execute("UPDATE fuzz_crashes SET status = ?", (earlier_status,))
+                self.db.execute("DELETE FROM llm_findings")
+                self.assertIsNotNone(self.process(second))
+                rows = self.db.execute(
+                    "SELECT status, stack_hash FROM fuzz_crashes ORDER BY id").fetchall()
+                self.assertEqual([r[0] for r in rows], [earlier_status, "reproduced"])
+                # The old record keeps its history under a retired key.
+                self.assertTrue(rows[0][1].startswith(rows[1][1] + "~"))
+                self.assertEqual(self.db.execute(
+                    "SELECT COUNT(*) FROM llm_findings WHERE origin = 'fuzz'").fetchone()[0], 1)
+
+    def test_a_project_harness_upgrades_an_unreviewed_crash(self):
+        first, second = self.inputs
+        self.assertIsNotNone(self.process(first))           # model harness: unclear
+        self.db.execute("UPDATE fuzz_targets SET kind = 'existing', "
+                        "source_path = 'fuzz/vp_fuzz_message.c' WHERE id = ?", (second,))
+        self.assertIsNotNone(self.process(second))
+        tiers = sorted(r[0] for r in self.db.execute(
+            "SELECT evidence_tier FROM llm_findings WHERE origin = 'fuzz'"))
+        self.assertEqual(tiers, ["crash_reproduced", "executed_check"])
+        # Once the project harness has it, a third sighting is a duplicate.
+        with open(self.inputs[second], "wb") as f:
+            f.write(b"AAAA")
+        self.assertIsNone(self.process(second))
+
+    def test_a_crash_that_fails_after_its_input_moved_is_requeued(self):
+        target_id, path = next(iter(self.inputs.items()))
+
+        async def broken_triage(*args, **kwargs):
+            raise RuntimeError("scripted triage failure")
+        self.lane._triage = broken_triage
+        with self.assertLogs("scanner.fuzz.lane", level="ERROR"):
+            self.assertIsNone(self.process(target_id))
+        self.assertFalse(os.path.exists(path))
+        work = os.path.dirname(path)
+        requeued = self.lane._pending_artifacts(work)
+        self.assertEqual(len(requeued), 1, os.listdir(work))
+        self.assertEqual(self.crashes(), [])
+        # The next look at the target processes it normally.
+        del self.lane._triage
+        with open(os.path.join(work, "fuzzer"), "w") as f:
+            f.write("placeholder")
+        self.lane._find_leftover_crash_inputs()
+        self.assertIn(target_id, self.lane._artifact_jobs)
+        self.assertEqual(self.lane._pick(), ("artifacts", target_id))
+        asyncio.run(self.lane._process_leftovers(target_id))
+        self.assertEqual([r[0] for r in self.crashes()], ["reproduced"])
+        self.assertEqual(self.lane._pending_artifacts(work), [])
+
+    def test_resume_puts_an_interrupted_crash_back_in_the_queue(self):
+        from scanner.db import reset_interrupted_work
+        target_id, path = next(iter(self.inputs.items()))
+        work = os.path.dirname(path)
+        crash_dir = os.path.join(work, "crashes", "abc")
+        os.makedirs(crash_dir)
+        shutil.move(path, os.path.join(crash_dir, "input"))
+        self.db.execute(
+            "INSERT INTO fuzz_crashes (target_id, stack_hash, bug_type, status, "
+            "reproducer_path) VALUES (?, 'abc', 'heap-buffer-overflow', 'new', ?)",
+            (target_id, os.path.join(crash_dir, "input")))
+        stats = reset_interrupted_work(self.db)
+        self.assertEqual(stats["fuzz_crashes"], 1)
+        self.assertEqual(self.crashes(), [])
+        self.assertEqual(len(self.lane._pending_artifacts(work)), 1)
+
+    def test_leaks_and_hangs_never_reach_the_top_tier(self):
+        target_id, _ = next(iter(self.inputs.items()))
+        from scanner.fuzz.sanitizer import parse_report
+        leak = ASAN_REPORT.replace(
+            "ERROR: AddressSanitizer: heap-buffer-overflow on address",
+            "ERROR: LeakSanitizer: detected memory leaks on address")
+        self.assertEqual(parse_report(leak).bug_type, "memory-leak")
+
+        async def leak_run(work_dir, input_path):
+            return None, parse_report(leak.replace("/src/repo", self.lane.repo_root), 1)
+        self.lane.runner.run_input = leak_run
+        # Leaks are not reported unless asked for ...
+        self.assertIsNotNone(self.process(target_id))
+        self.assertEqual(self.crashes()[0][0], "ignored")
+        # ... and when they are, not as a reproduced memory-safety crash,
+        # even through the project's own harness.
+        self.db.execute("DELETE FROM fuzz_crashes")
+        self.lane.cfg.detect_leaks = True
+        self.db.execute("UPDATE fuzz_targets SET kind = 'existing', "
+                        "source_path = 'fuzz/vp_fuzz_message.c' WHERE id = ?", (target_id,))
+        with open(self.inputs[target_id], "wb") as f:
+            f.write(b"AAAA")
+        self.assertIsNotNone(self.process(target_id))
+        tier, cwe = self.db.execute(
+            "SELECT evidence_tier, cwe FROM llm_findings WHERE origin = 'fuzz'").fetchone()
+        self.assertEqual((tier, cwe), ("executed_check", "CWE-401"))
+
+    def test_stop_cancels_a_running_recipe_build(self):
+
+        async def scenario():
+            ran = asyncio.Event()
+
+            async def slow_prepare(scratch):
+                ran.set()
+                await asyncio.sleep(3600)
+            self.lane.builder.prepare = slow_prepare
+            self.lane.cfg.workers = 1
+            await self.lane.start()
+            await asyncio.wait_for(ran.wait(), 5)
+            await asyncio.wait_for(self.lane.stop(), 5)
+            return self.lane._startup_task.cancelled()
+
+        self.assertTrue(asyncio.run(scenario()))
 
 
 class TestToolchainDetection(unittest.TestCase):
