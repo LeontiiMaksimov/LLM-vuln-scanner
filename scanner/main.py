@@ -764,12 +764,15 @@ async def run_scan(
         else "Passes 4/5 are not selected")
 
     # ─── Validate environment before doing any work ──────────
-    errors, warnings = validate_environment(config, check_llm=llm_passes_wanted)
+    errors, warnings, llm_errors = validate_environment(
+        config, check_llm=llm_passes_wanted, split_llm=True)
     llm_for_fuzz_only = False
     if fuzz_only and not errors:
         # Fuzz-only can use a model (to write harnesses and triage
-        # crashes) but does not need one.
-        fuzz_llm_errors, fuzz_llm_warnings = validate_environment(config, check_llm=True)
+        # crashes) but does not need one: a missing endpoint is a warning,
+        # not a blocking error.
+        _, fuzz_llm_warnings, fuzz_llm_errors = validate_environment(
+            config, check_llm=True, split_llm=True)
         if fuzz_llm_errors:
             warnings.append(
                 "no usable model endpoint, so --fuzz-only will run only "
@@ -786,6 +789,19 @@ async def run_scan(
         logger.error(f"{len(errors)} blocking environment error(s). Fix them and rerun.")
         status.update(status='failed', error=errors[0][:500])
         return 4
+    if llm_errors:
+        # The model is needed (analysis passes) but its endpoint is
+        # unreachable or not serving the configured model. Exit 2, the
+        # documented "model endpoint not usable at startup".
+        for e in llm_errors:
+            logger.error(f"Model endpoint error: {e}")
+        logger.error(
+            "The model endpoint is not usable at startup. Start the server "
+            "and load the model, then rerun (--check shows what the scanner "
+            "sees). To run without a model: --fuzz-only (fuzzing lane only) "
+            "or --dry-run (Phase A only).")
+        status.update(status='failed', error=llm_errors[0][:500])
+        return 2
 
     # ─── Model endpoints ─────────────────────────────────────
     llm: Optional[LLMRouter] = None

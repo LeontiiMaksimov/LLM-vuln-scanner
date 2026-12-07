@@ -309,8 +309,9 @@ fuzzing:
     max_fix_attempts: 3         # compiler errors fed back to the model
 
     # recipe mode. Commands run with bash in a copy of the repository
-    # (copy_repo) with CC, CXX, CFLAGS, CXXFLAGS, FUZZ_CFLAGS,
-    # FUZZ_CXXFLAGS, LIB_FUZZING_ENGINE and SRC exported, like an
+    # (copy_repo) with CC, CXX, CFLAGS, CXXFLAGS (also as FUZZ_CFLAGS /
+    # FUZZ_CXXFLAGS), LIB_FUZZING_ENGINE, SRC (the build tree) and OUT (a
+    # directory for any fuzzers the recipe builds itself) exported, like an
     # OSS-Fuzz build.sh. Example:
     #   mode: recipe
     #   setup_commands:

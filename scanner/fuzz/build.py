@@ -23,7 +23,8 @@ AUTO (default) - no project build system involved
 
 RECIPE - you supply the project build
     `setup_commands` run once (in a copy of the repository by default),
-    with CC/CXX/CFLAGS/CXXFLAGS/LIB_FUZZING_ENGINE exported the way
+    with CC/CXX/CFLAGS/CXXFLAGS (also FUZZ_CFLAGS/FUZZ_CXXFLAGS) /
+    LIB_FUZZING_ENGINE/SRC/OUT exported the way
     OSS-Fuzz does, and must leave sanitizer-instrumented libraries or
     objects behind. Every harness is then compiled alone and linked
     against `link_args`.

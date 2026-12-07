@@ -166,6 +166,13 @@ class EndToEndCase(unittest.TestCase):
 class TestLLMOnlyScan(EndToEndCase):
     """The scan without a fuzzer: what the LLM lane alone must get right."""
 
+    def test_unreachable_model_endpoint_exits_2(self):
+        """A scan that needs the model, with its endpoint down, exits 2
+        (the documented "model endpoint not usable at startup"), not 4,
+        so a monitor can tell a dead server from a bad config."""
+        config = self.make_config(base_url="http://127.0.0.1:9/v1")  # nothing listens
+        self.assertEqual(self.scan(config, no_fuzz=True), 2)
+
     def test_full_pipeline(self):
         config = self.make_config()
         code = self.scan(config, no_fuzz=True)

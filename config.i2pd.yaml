@@ -79,7 +79,7 @@ llm:
   request_timeout_seconds: 300
   keep_alive: "24h"
 
-  # Reasoning stays ENABLED. Thinking chain fits in num_predict=14000
+  # Reasoning stays ENABLED. Thinking chain fits in num_predict=13000
   # for ~99% of functions. The few that need more trigger the retry
   # ladder which escalates into the 32K/65K ctx zones as last resort.
   think: true

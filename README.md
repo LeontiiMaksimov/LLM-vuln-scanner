@@ -328,7 +328,9 @@ particular defines. When a harness cannot be built within
 
 **`recipe`** runs your `setup_commands` once, with bash, in a copy of
 the repository (`<workdir>/fuzz/build-tree`), with `CC`, `CXX`, `CFLAGS`,
-`CXXFLAGS` (sanitizer flags included), `LIB_FUZZING_ENGINE` and `SRC`
+`CXXFLAGS` (sanitizer flags included; also as `FUZZ_CFLAGS` /
+`FUZZ_CXXFLAGS`), `LIB_FUZZING_ENGINE`, `SRC` (the build tree) and `OUT`
+(a directory for any fuzzers the recipe builds itself, OSS-Fuzz style)
 exported, the way an OSS-Fuzz `build.sh` expects. Every harness is then
 compiled with `include_dirs` and linked against `link_args` (paths
 relative to the build tree). Use it for any real project with a build
@@ -532,7 +534,7 @@ SCANNER_E2E_REQUIRE_FUZZ=1 venv/bin/python -m unittest tests.test_scanner tests.
 | Module | Tests | What |
 |---|---|---|
 | `tests.test_scanner` | 45 | the original unit tests: config, schema, gitignore, cflow parsing, prompts, dedup, risk patterns, reporter |
-| `tests.test_upgrade` | 160 | backends over HTTP against the fake server, retry and outage handling, schema migration, config loading and errors, extraction and inventory, evidence tiers, prioritisation and taint groups, cflow, context assembly, prompt text, the judge's refutation rule, report content, ordering and clustering, SARIF locations, sanitizer parsing, harness parsing, sandbox, crash deduplication, toolchain detection, CLI, preflight output |
+| `tests.test_upgrade` | 170 | backends over HTTP against the fake server, retry and outage handling, schema migration, config loading and errors, extraction and inventory, evidence tiers, prioritisation and taint groups, cflow, context assembly, prompt text, the judge's refutation rule, report content, ordering and clustering, SARIF locations, sanitizer parsing, harness parsing, sandbox, crash deduplication, toolchain detection, CLI, preflight output |
 | `tests.test_e2e` | 24 | whole scans of `tests/fixtures/vulnparse`: 11 LLM-only, 12 with real clang/libFuzzer (including `--test-build` and the auto-mode closure cases drawn from openssh and i2pd), 1 Ctrl-C during Phase A in a subprocess |
 
 239 tests. No GPU, model or network is needed. The whole suite takes

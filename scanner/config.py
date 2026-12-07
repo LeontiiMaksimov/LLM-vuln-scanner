@@ -431,9 +431,10 @@ class FuzzBuildConfig:
     # Extra source files always compiled in (auto mode), repo-relative.
     extra_sources: list[str] = field(default_factory=list)
     # Shell commands run once, in the build tree (a copy of the
-    # repository), with CC/CXX/CFLAGS/CXXFLAGS/LIB_FUZZING_ENGINE/SRC/OUT
-    # exported. recipe mode: the project build. auto mode: optional,
-    # typically just the configure step that generates config.h.
+    # repository), with CC/CXX/CFLAGS/CXXFLAGS (also FUZZ_CFLAGS/
+    # FUZZ_CXXFLAGS) / LIB_FUZZING_ENGINE/SRC/OUT exported. recipe mode:
+    # the project build. auto mode: optional, typically just the configure
+    # step that generates config.h.
     setup_commands: list[str] = field(default_factory=list)
     setup_timeout_seconds: int = 3600
     # Arguments appended to every harness link line. Recipe mode: the
@@ -849,13 +850,23 @@ def apply_workdir(config: Config, workdir: str) -> None:
 def validate_environment(
     config: Config,
     check_llm: bool = True,
-) -> tuple[list[str], list[str]]:
+    *,
+    split_llm: bool = False,
+):
     """
     Validate that the runtime environment matches what the config requires.
 
-    Returns (errors, warnings):
-        errors:   blocking issues that will cause the scan to fail
-        warnings: things that may degrade quality but don't block execution
+    Returns (errors, warnings), or (errors, warnings, llm_errors) when
+    split_llm is set:
+        errors:     blocking issues that will cause the scan to fail
+        warnings:   things that may degrade quality but don't block execution
+        llm_errors: the subset of blocking issues that are a model endpoint
+                    being unreachable or not serving the configured model.
+                    With split_llm, these are returned separately (and left
+                    out of `errors`) so the caller can exit 2 ("model
+                    endpoint not usable at startup") rather than 4
+                    ("configuration or environment problem"). Without
+                    split_llm they are merged into `errors` as before.
 
     The orchestrator treats any errors as fatal and refuses to run.
 
@@ -973,11 +984,16 @@ def validate_environment(
             warnings.append(message)
 
     if not check_llm:
-        return errors, warnings
+        return (errors, warnings, []) if split_llm else (errors, warnings)
 
     # --- LLM endpoints: reachable, and serving the configured model ---
     from scanner.llm_backends import check_endpoint
 
+    # Endpoint reachability/model-availability problems are collected
+    # separately from the rest so the orchestrator can report them as
+    # "model endpoint not usable" (exit 2). A malformed llm.roles entry is
+    # a static config problem (exit 4), so it stays in `errors`.
+    llm_errors: list[str] = []
     seen: set[tuple] = set()
     local_endpoint = False
     for role in LLM_ROLES:
@@ -993,7 +1009,7 @@ def validate_environment(
         if any(h in resolved.endpoint for h in ("127.0.0.1", "localhost", "[::1]")):
             local_endpoint = True
         endpoint_errors, endpoint_warnings = check_endpoint(resolved)
-        errors.extend(endpoint_errors)
+        llm_errors.extend(endpoint_errors)
         warnings.extend(endpoint_warnings)
 
     # --- GPU present (only meaningful when the model runs here) ---
@@ -1019,4 +1035,7 @@ def validate_environment(
                 "an NVIDIA GPU."
             )
 
+    if split_llm:
+        return errors, warnings, llm_errors
+    errors.extend(llm_errors)
     return errors, warnings
