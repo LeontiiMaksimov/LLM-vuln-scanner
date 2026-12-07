@@ -52,6 +52,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from scanner import __version__
 from scanner.config import Config
@@ -475,6 +476,38 @@ def _fingerprint(f: dict) -> str:
     return hashlib.sha256(basis.encode()).hexdigest()[:32]
 
 
+def _artifact_location(path: str, repo_root: str, in_target: bool = False) -> dict:
+    """
+    A SARIF artifactLocation. SARIF wants URI references: a path in the
+    repository is made relative to %SRCROOT% (so viewers resolve it
+    against a checkout), another absolute path becomes a file: URI, and
+    anything else (a toolchain's "csu/../csu/libc-start.c") is
+    percent-encoded as it stands.
+
+    in_target: the frame is in code under test. A recipe build compiles
+    a copy of the repository, so its path is mapped back to the
+    repository file it was copied from.
+    """
+    if os.path.isabs(path) and repo_root:
+        root = os.path.abspath(repo_root)
+        absolute = os.path.abspath(path)
+        relative = None
+        if absolute.startswith(root + os.sep):
+            relative = os.path.relpath(absolute, root)
+        elif in_target:
+            parts = absolute.strip(os.sep).split(os.sep)
+            for i in range(1, len(parts)):
+                tail = os.path.join(*parts[i:])
+                if os.path.isfile(os.path.join(root, tail)):
+                    relative = tail
+                    break
+        if relative is not None:
+            return {"uri": quote(relative.replace(os.sep, '/')),
+                    "uriBaseId": "%SRCROOT%"}
+        return {"uri": Path(absolute).as_uri()}
+    return {"uri": quote(path.replace(os.sep, '/'))}
+
+
 def build_sarif(entries: list[dict], project_name: str, repo_root: str) -> dict:
     rules: dict[str, dict] = {}
     results = []
@@ -535,7 +568,8 @@ def build_sarif(entries: list[dict], project_name: str, repo_root: str) -> dict:
         if f.get('file_path'):
             result["locations"] = [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": f['file_path'], "uriBaseId": "%SRCROOT%"},
+                    "artifactLocation": {"uri": quote(f['file_path']),
+                                         "uriBaseId": "%SRCROOT%"},
                     "region": _region(f),
                 },
                 "logicalLocations": [{
@@ -548,7 +582,8 @@ def build_sarif(entries: list[dict], project_name: str, repo_root: str) -> dict:
                 location: dict = {"message": {"text": frame.get('function') or '?'}}
                 if frame.get('file') and frame.get('line'):
                     location["physicalLocation"] = {
-                        "artifactLocation": {"uri": frame['file']},
+                        "artifactLocation": _artifact_location(
+                            frame['file'], repo_root, frame.get('origin') == 'target'),
                         "region": {"startLine": int(frame['line'])},
                     }
                 frames.append({"location": location})
@@ -566,7 +601,8 @@ def build_sarif(entries: list[dict], project_name: str, repo_root: str) -> dict:
                 "name": TOOL_NAME, "version": __version__,
                 "rules": list(rules.values()),
             }},
-            "originalUriBaseIds": {"%SRCROOT%": {"uri": f"file://{repo_root}/"}},
+            "originalUriBaseIds": {"%SRCROOT%": {
+                "uri": Path(os.path.abspath(repo_root or '.')).as_uri().rstrip('/') + '/'}},
             "automationDetails": {"id": f"{project_name}/{int(time.time())}"},
             "results": results,
         }],

@@ -1683,6 +1683,42 @@ class TestReportOrdering(unittest.TestCase):
         self.assertIn("cd /w &amp;&amp; ./fuzzer input", html)
         self.assertIn("Scanned:", html)
 
+    def test_sarif_locations_are_uri_references(self):
+        import tempfile
+        from scanner.reporter import build_sarif, fetch_report
+        root = tempfile.mkdtemp(prefix="my repo ")
+        os.makedirs(os.path.join(root, "src"))
+        open(os.path.join(root, "src", "a b.c"), "w").close()
+        copy = tempfile.mkdtemp(prefix="work")
+        self.add_crash(1, 2)
+        self.db.execute("UPDATE fuzz_crashes SET frames = ?", (json.dumps([
+            {"function": "in_repo", "file": os.path.join(root, "src", "a b.c"),
+             "line": 3, "origin": "target"},
+            # A recipe build compiles a copy of the repository.
+            {"function": "in_copy", "file": os.path.join(copy, "src", "src", "a b.c"),
+             "line": 4, "origin": "target"},
+            {"function": "harness", "file": os.path.join(copy, "harness.c"),
+             "line": 5, "origin": "harness"},
+            {"function": "libc", "file": "csu/../csu/libc-start.c", "line": 6,
+             "origin": "runtime"},
+        ]),))
+        self.add(2, "HIGH", "CONFIRMED", tier="crash_reproduced", origin="fuzz", crash_id=1)
+        self.db.execute("UPDATE files SET path = 'src/a b.c'")
+        sarif = build_sarif(fetch_report(self.db), "proj", root)
+        run = sarif["runs"][0]
+        base = run["originalUriBaseIds"]["%SRCROOT%"]["uri"]
+        self.assertTrue(base.startswith("file:///") and base.endswith("/"), base)
+        self.assertNotIn(" ", base)
+        result = run["results"][0]
+        self.assertEqual(result["locations"][0]["physicalLocation"]["artifactLocation"],
+                         {"uri": "src/a%20b.c", "uriBaseId": "%SRCROOT%"})
+        frames = [fr["location"]["physicalLocation"]["artifactLocation"]
+                  for fr in result["stacks"][0]["frames"]]
+        self.assertEqual(frames[0], {"uri": "src/a%20b.c", "uriBaseId": "%SRCROOT%"})
+        self.assertEqual(frames[1], {"uri": "src/a%20b.c", "uriBaseId": "%SRCROOT%"})
+        self.assertTrue(frames[2]["uri"].startswith("file:///"))
+        self.assertEqual(frames[3], {"uri": "csu/../csu/libc-start.c"})
+
     def test_report_lists_targets_that_did_not_build_and_partial_runs(self):
         from scanner.reporter import build_html, fetch_report, scan_overview
         self.db.execute(
