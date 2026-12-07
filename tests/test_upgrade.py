@@ -2174,6 +2174,9 @@ class TestHarnessHelpers(unittest.TestCase):
         self.assertEqual(builder._source_defining(
             "i2p::stream::Stream::Send(unsigned char const*, unsigned long)",
             have, set()), "core/Streaming.cpp")
+        # The vtable of a class lives with its out-of-line methods.
+        self.assertEqual(builder._source_defining(
+            "vtable for i2p::stream::Stream", have, set()), "core/Streaming.cpp")
         # Unqualified C symbols resolve as before.
         self.assertIsNotNone(builder._source_defining("GetLocale", have, set()))
 

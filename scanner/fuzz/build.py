@@ -674,6 +674,26 @@ class Builder:
     def _source_defining(self, symbol: str, have: list[str],
                          textual: set[str]) -> Optional[str]:
         """The project source file that defines an undefined symbol."""
+        # C++ "vtable for ns::Class" / "typeinfo for ns::Class": emitted
+        # with the class's first out-of-line virtual method, so any file
+        # defining Class:: methods is the place to look; the one with the
+        # most of them is most likely the class's own.
+        special = re.match(
+            r'(?:vtable|typeinfo|typeinfo name|VTT|construction vtable) for (.+)$',
+            symbol.strip())
+        if special:
+            scope = self._symbol_scope(special.group(1) + "::x")
+            if not scope:
+                return None
+            counts: dict[str, int] = {}
+            for (path,) in self.db.execute(
+                    "SELECT fi.path FROM functions f JOIN files fi ON f.file_id = fi.id "
+                    "WHERE f.name LIKE ? AND fi.is_test = 0 AND fi.is_generated = 0",
+                    (scope + "::%",)):
+                if path.lower().endswith(SOURCE_EXTENSIONS) and path not in have \
+                        and path not in textual:
+                    counts[path] = counts.get(path, 0) + 1
+            return max(sorted(counts), key=counts.get) if counts else None
         # C++: "ns::Class::method(int, char const*)" -> "method"
         name = re.sub(r'\(.*$', '', symbol).strip()
         name = name.rsplit('::', 1)[-1].strip()
