@@ -95,101 +95,188 @@ Read this before trusting the tool with a week of GPU time.
 sudo ./scripts/setup-debian.sh        # Debian/Ubuntu: packages, venv, toolchain
 ```
 
-or by hand:
+or by hand (Python 3.11+):
 
 ```bash
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
-sudo apt install clang llvm bubblewrap cflow     # fuzzing lane + call graph
-sudo apt install libclang-rt-dev                 # or libclang-rt-<N>-dev
+sudo apt install clang llvm bubblewrap        # fuzzing lane + its sandbox
+sudo apt install libclang-rt-dev              # if --check says libFuzzer is missing
+                                              # (older releases: libclang-rt-<N>-dev)
+sudo apt install cflow                        # optional: better call graph
+venv/bin/pip install semgrep                  # optional: SAST hints (~200 MB)
 ```
 
 Without clang/libFuzzer the scanner still works, LLM-only, and says so
-at startup.
+at startup. `scripts/run-scan.sh` expects the venv at `./venv` (override
+with `VENV=/path/to/venv`).
 
 ### 2. Start a model
 
-**Strata** (default in `config.example.yaml`):
+Pick one. Each block is complete; the scanner itself starts no server.
+
+**Strata.** Strata serves an OpenAI-compatible API under `/v1` on
+`127.0.0.1`, on the port given by `--port` (clients assume 8080 when
+none is given):
 
 ```bash
 strata launch --family qwen --model iq3_s --context 128k --parallel 4 \
     --port 8080 --yes --no-tui
 strata launch --status
+./scripts/run-scan.sh /path/to/code --backend strata --check
+# another port:  --base-url http://127.0.0.1:<port>/v1
 ```
 
-Set `llm.context_window` and `llm.max_concurrent_requests` in the config
-to match `--context` and `--parallel`. If the server reports a smaller
-per-request window than configured (a llama.cpp-based server may split
-`--context` across its `--parallel` slots), the scanner warns and sizes
-prompts for the smaller number.
+The Strata support has **not** been run against a real Strata server
+(see [What has and has not been validated](#what-has-and-has-not-been-validated));
+it uses the OpenAI-compatible endpoints `GET /v1/models` and
+`POST /v1/chat/completions`, tries llama.cpp's `GET /props` for the
+context size, and reads reasoning from `reasoning_content` when present. `--check` shows the model and context
+window the server reports. If it reports a smaller per-request window
+than `--context` (a llama.cpp-based server may split `--context` across
+`--parallel` slots), prompts are sized for the smaller number.
 
-**Ollama**: `ollama pull <model>`, then use the Ollama block in the `llm`
-section of `config.example.yaml`. Existing Ollama config files keep
-working unchanged.
+**Ollama:**
 
-**Anything OpenAI-compatible**: `llm.backend: openai` and `llm.base_url`.
+```bash
+ollama pull batiai/gemma4-31b:q6            # or any other tag
+./scripts/run-scan.sh /path/to/code --backend ollama \
+    --model batiai/gemma4-31b:q6 --check
+```
 
-### 3. Configure and check
+**Any other OpenAI-compatible server** (llama.cpp `llama-server`, vLLM,
+LM Studio, ...):
+
+```bash
+./scripts/run-scan.sh /path/to/code --backend openai \
+    --base-url http://127.0.0.1:8000/v1 --check
+# with an API key: put it in an environment variable and set
+# llm.api_key_env to that variable's name in config.yaml
+```
+
+### 3. Check, then scan
+
+With no `config.yaml`, built-in defaults are used and everything the
+scanner writes goes to `./scan-out`. That is enough for a first scan:
+
+```bash
+# What would be scanned, best targets first (no model, a few minutes)
+./scripts/run-scan.sh /path/to/code --dry-run
+
+# Is everything in place? Names every missing piece and how to fix it.
+./scripts/run-scan.sh /path/to/code --backend strata --check
+
+# A first, short scan: both lanes, 2 hours, then judge and report
+./scripts/run-scan.sh /path/to/code --backend strata --time-budget 2
+```
+
+`--check` scans nothing. It shows the target, the model and context
+window that will be used, what each lane will do, whether fuzzing is
+available and how it will be isolated, where output goes, and every
+blocking problem with a suggested fix. It exits 0 when a scan can start.
+
+For anything beyond that, make a config file; every key is documented
+in it, and the ones most people set are at the top:
 
 ```bash
 cp config.example.yaml config.yaml
-$EDITOR config.yaml                    # target.repo_root, llm section
+$EDITOR config.yaml                    # llm section; target is optional
 ./scripts/run-scan.sh /path/to/code --workdir ./scan-out --check
 ```
 
-`--check` scans nothing. It reports whether the model endpoint answers,
-which model and context window will be used, whether fuzzing is
-available and how it will be isolated, and every blocking problem with a
-suggested fix.
+`--workdir DIR` (or `workdir:` in the config) keeps the database,
+reports, log, status file and fuzzing scratch under one directory. The
+example config's individual paths (`/dev/shm`, `/mnt/nvme/scanner`,
+`/var/log`) suit the dedicated machine `setup-debian.sh` prepares and
+need root or that machine's layout anywhere else.
 
-`--workdir DIR` keeps the database, reports, logs and fuzzing scratch
-under one directory. Without it the paths in the config are used; the
-example config's defaults (`/dev/shm`, `/mnt/nvme/scanner`, `/var/log`)
-suit the dedicated machine that `setup-debian.sh` prepares.
+### 4. While it runs
 
-### 4. Scan
+The console shows the current phase, then one progress line a minute
+(`logging.progress_interval_seconds`), for example:
 
-```bash
-# Both lanes, stop analysing after 8 hours, then judge and report
-./scripts/run-scan.sh /path/to/code --workdir ./scan-out --time-budget 8
-
-# Continue where that left off
-./scripts/run-scan.sh /path/to/code --workdir ./scan-out --resume
-
-# LLM-only
-./scripts/run-scan.sh /path/to/code --workdir ./scan-out --no-fuzz
-
-# Fuzz the repository's own harnesses; no model needed
-./scripts/run-scan.sh /path/to/code --workdir ./scan-out --fuzz-only
+```
+Progress [analysis] | functions 412/3155, groups 37/2557 | raw findings (before
+merging): 1 reproduced crash, 0 executed check, 6 judge-confirmed, 19 unverified
+| fuzz: 6/14 targets active, 48,210,333 execs | model: 2,906 calls, 3 failed |
+96 items/h, LLM lane ETA ~59.0 h
 ```
 
+A reproduced crash is printed at once as a block between `====` lines
+with a copy-pasteable reproduce command and the path of its
+`REPRODUCE.txt`, and the `_latest` reports are rewritten. The same
+numbers are written as JSON to `<workdir>/status.json` (or
+`--status-file PATH`): `status`, `phase`, `pass_name`, `progress`
+(functions/groups done and total, findings by tier, fuzz targets,
+executions, model calls and failures, rate, ETA), `findings_by_evidence`,
+`fuzz`, `report` and `error`. The full log is in `<workdir>/scanner.log`.
+
 Reports appear in `<workdir>/reports/` as `<project>_latest.html`,
-`.sarif` and `.json`. They are rewritten during the scan (every
-`output.live_report_interval_seconds`, and at once when a crash is
-reproduced) and on every way out: finished, time budget reached,
-Ctrl-C, model endpoint lost. A finished scan also writes timestamped
-copies.
+`.sarif` and `.json` (`<project>` is the target directory's name unless
+`target.project_name` says otherwise). They are rewritten during the
+scan (every `output.live_report_interval_seconds`, and at once when a
+crash is reproduced) and on every way out: finished, time budget
+reached, Ctrl-C, model endpoint lost. A finished scan also writes
+timestamped copies.
+
+Ctrl-C (or SIGTERM) stops the fuzzers, writes an interim report and
+prints the exact command that continues the scan (the same command
+with `--resume`). A second Ctrl-C exits at once.
 
 ## Reading a report
 
-Open the HTML. If anything was reproduced, a banner at the top says so
-and gives the first reproduce command. Entries follow in tier order.
-Each reproduced crash shows:
+Open `<project>_latest.html` in a browser. From the top:
 
-- the reproduce command (`cd <target dir> && ASAN_OPTIONS=... ./fuzzer <input>`),
-- how many runs reproduced it, the input size, which harness found it
-  and who wrote that harness, and the harness-triage verdict,
-- the symbolised stack with frames marked target / harness / runtime,
-- the LLM finding that predicted it, if one did,
-- other fuzz targets that reached the same defect.
+- a red banner if anything was reproduced, with the first reproduce
+  command;
+- what was scanned (path, files, languages, lines, what was skipped),
+  how far the LLM analysis got and what fuzzing did; **"Interim report"**
+  means the scan is still running or was stopped, **"Partial scan"** means
+  it finished but left work (time budget, failed model calls) that
+  `--resume` will do;
+- counts per evidence tier, then an index of every entry (number,
+  tier, severity, CWE, file:line, function) with links;
+- filter buttons and a search box (file, function, CWE, any text);
+- the entries, strongest evidence first, each with a `#N` anchor.
 
-`<reports>/<project>_artifacts/crash_<id>/` holds a copy of everything
-needed to reproduce without the scan's scratch directory: the input, the
-sanitizer log, the harness, `build.sh` and a `REPRODUCE.txt`.
+What the tiers mean for you:
 
-The SARIF file carries the same entries, strongest first, with the
-evidence tier and reproduce command in each result's properties. The
-JSON adds the list of crashes that were *not* reported and why (harness
-fault, not reproducible, timeout/OOM).
+| Tier | What it means | What to do |
+|---|---|---|
+| **Reproduced crash** | A sanitizer caught a memory-safety or UB fault in the project's code, on every re-run of the saved input, through the project's own harness or one that passed harness triage. | Reproduce it (command in the entry), read the stack, fix it. This is a real bug in the code as built; whether it is reachable from real inputs depends on the harness. |
+| **Supported by an executed check** | A deterministic crash in the project's code, but through a model-written harness nobody could vouch for, or a hang/OOM. | Read the harness first (`harness.c` in the artifacts). If it calls the code the way real callers can, treat it as a reproduced crash. |
+| **Judge-confirmed (not executed)** | The finder reported it; a second pass, trying to refute it with more context, could not. Nothing was run. | A lead, not a proof. Check the quoted code and the attack path by hand. |
+| **Unverified** | The judge was unsure, or has not judged it yet. | Lowest confidence; read when the tiers above are done. |
+
+A tier is only ever raised. Findings the judge refuted are left out (the
+JSON counts them; they stay in the database).
+
+Each reproduced crash shows the reproduce command
+(`cd <target dir> && ASAN_OPTIONS=... ./fuzzer <input>`), how many runs
+reproduced it, the input size, which harness found it and who wrote it,
+the harness-triage verdict, the symbolised stack with frames marked
+target / harness / runtime, the input as a hexdump, the full sanitizer
+report (collapsed), the LLM finding that predicted it, the suggested fix,
+and other fuzz targets that reached the same defect.
+
+`<reports>/<project>_artifacts/crash_<id>/` holds everything needed to
+reproduce without the scan's scratch directory: `input`, `sanitizer.log`,
+the harness, `build.sh` and `REPRODUCE.txt`, which says how to
+
+- re-run one crash with the binary the scan built (the command above;
+  works while `<workdir>/fuzz` exists), and
+- rebuild from source and re-run: `sh build.sh && ./fuzzer input` in
+  that directory (`build.sh` names the source tree by absolute path;
+  edit it if the tree moved).
+
+At the bottom, collapsed: fuzz targets that did not build (first error
+and build script each), and crashes that were seen but not reported, with
+why (harness fault, not reproducible, timeout/OOM).
+
+The SARIF file (checked against the SARIF 2.1.0 JSON schema; not yet
+tried in GitHub code scanning or the VS Code SARIF viewer) carries the same entries,
+strongest first, with the evidence tier and reproduce command in each
+result's `properties`, and the crash stack in `stacks`. The JSON adds
+the scan overview and the list of discarded crashes.
 
 One entry is one root cause: findings from several lenses, the variant
 search and the fuzzer that point at the same function and bug class are
@@ -209,25 +296,63 @@ it fails for code that needs generated headers, a `config.h`, or
 particular defines. When a harness cannot be built within
 `max_fix_attempts`, that target is dropped and the scan goes on.
 
-**`recipe`** runs your `setup_commands` once, in a copy of the
-repository, with `CC`, `CXX`, `CFLAGS`, `CXXFLAGS` (sanitizer flags
-included), `LIB_FUZZING_ENGINE` and `SRC` exported, the way an OSS-Fuzz
-`build.sh` expects. Every harness is then linked against `link_args`:
+**`recipe`** runs your `setup_commands` once, with bash, in a copy of
+the repository (`<workdir>/fuzz/build-tree`), with `CC`, `CXX`, `CFLAGS`,
+`CXXFLAGS` (sanitizer flags included), `LIB_FUZZING_ENGINE` and `SRC`
+exported, the way an OSS-Fuzz `build.sh` expects. Every harness is then
+compiled with `include_dirs` and linked against `link_args` (paths
+relative to the build tree). Use it for any real project with a build
+system.
+
+A worked example, the one the test suite runs against
+`tests/fixtures/vulnparse` (whose Makefile has a `libvp.a` target):
 
 ```yaml
 fuzzing:
   build:
     mode: recipe
     setup_commands:
-      - ./configure --disable-shared
-      - make -j"$(nproc)"
-    link_args: [src/.libs/libfoo.a, -lz]
-    include_dirs: [include]
+      # Build a static library of the code under test with the
+      # sanitizer flags. Pass $CC/$CFLAGS explicitly: many Makefiles
+      # ignore them from the environment.
+      - make libvp.a CC="$CC" CFLAGS="$CFLAGS"
+    link_args: [libvp.a]      # what every harness is linked against
+    include_dirs: [include]   # so harnesses can #include "vp.h"
 ```
 
-Use `recipe` for any real project with a build system. If the recipe
-fails, the lane is switched off with the command's output in the log and
-the scan continues LLM-only (`--fuzz-only` exits with an error instead).
+The same shape for an autotools project (a template, not tested):
+
+```yaml
+fuzzing:
+  build:
+    mode: recipe
+    setup_commands:
+      - ./configure --disable-shared CC="$CC" CFLAGS="$CFLAGS"
+      - make -j"$(nproc)"
+    link_args: [src/.libs/libfoo.a, -lz]   # the project's library + system libs
+    include_dirs: [include, src]
+```
+
+Try a recipe before a long scan; no model is needed:
+
+```bash
+./scripts/run-scan.sh /path/to/code --config config.yaml --test-build
+./scripts/run-scan.sh /path/to/code --config config.yaml --test-build my_harness.c
+```
+
+`--test-build` runs the recipe, then builds every
+`LLVMFuzzerTestOneInput` harness in the repository (or the one given),
+and prints `OK` with the binary and a command to try it, or `FAIL` with
+the first compiler/linker errors and the build script, which you can
+rerun by hand (`sh <dir>/build.sh`). Typical fixes: an `undefined
+reference` means a library is missing from `link_args`; a missing header
+means `include_dirs` (or a recipe step that generates it).
+
+During a scan, if the recipe fails the lane is switched off with the
+command's output in the log and the scan continues LLM-only
+(`--fuzz-only` exits with an error instead). Targets that do not build
+are logged with their first error and listed at the bottom of the HTML
+report.
 
 Harnesses already in the repository (any C/C++ file defining
 `LLVMFuzzerTestOneInput`) are used first, together with their
@@ -271,32 +396,72 @@ trust inside a VM or container.
   functions as failed, writes a report of what it has, and exits with
   code 7. Fix the server and `--resume`.
 
-Exit codes: `0` finished (including "stopped at the time budget"),
-`1` failed, `2` model not ready, `4` environment or configuration
-problem, `5` bad arguments, `6` database schema problem, `7` model
-endpoint lost mid-scan, `130` interrupted.
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | finished (also: stopped at the time budget; the report says what is left) |
+| 1 | the scan failed unexpectedly (see the log; an interim report is written) |
+| 2 | the model endpoint is not usable at startup |
+| 4 | configuration or environment problem: missing/invalid config, a target that is not a directory, unwritable directory, missing toolchain when fuzzing was required, a `--test-build` that failed (the message names the key or tool) |
+| 5 | bad command-line arguments |
+| 6 | database schema missing or incompatible |
+| 7 | the model endpoint stopped answering mid-scan (fix it, then `--resume`) |
+| 130 | interrupted (Ctrl-C / SIGTERM; rerun with `--resume`) |
+
+`--help` lists the same table.
 
 ## Command line
 
 ```
-python -m scanner.main --config config.yaml [options]
+python -m scanner.main [--config FILE] --target PATH [options]
+scripts/run-scan.sh PATH [options]       # the same, with ./venv and ./config.yaml
 
-  --target PATH         override target.repo_root
-  --workdir DIR         keep database, snapshots, reports, log and fuzzing
-                        scratch under DIR
+what to scan and where output goes
+  --config FILE         config file; without it built-in defaults are used
+                        and output goes to ./scan-out
+  --target PATH         source tree (overrides target.repo_root)
+  --workdir DIR         database, snapshots, reports, log, status and
+                        fuzzing scratch under DIR
+
+model endpoint (override the config's llm section)
+  --backend strata|ollama|openai
+  --base-url URL        e.g. http://127.0.0.1:8080/v1 (ollama: its host)
+  --model NAME          optional for strata/openai (first served model)
+
+what to run
   --check               preflight only
+  --test-build [HARNESS]  run the fuzz build recipe and build harnesses only
   --resume              continue the scan in the existing database
   --time-budget HOURS   stop analysis and fuzzing after HOURS, then judge
                         and report
   --no-fuzz             LLM-only
   --fuzz-only           fuzzing lane only (no LLM analysis passes)
-  --dry-run             Phase A + reports only: no model, no fuzzing
+  --dry-run             Phase A only: what would be scanned, no model
   --passes 0,1,2,3      run only these passes on the existing database
-  --status-file PATH    write JSON status for external monitoring
+  --status-file PATH    JSON status for monitoring (default with a workdir:
+                        DIR/status.json)
 ```
 
-`scripts/run-scan.sh <target> [options]` is the same with the venv and
-`config.yaml` filled in.
+`scripts/run-scan.sh` uses `./venv` (or `$VENV`) and `./config.yaml`
+(or `$CONFIG`) when it exists, built-in defaults otherwise. Relative
+paths are relative to where you run it.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `Cannot reach http://127.0.0.1:8080/v1/models: Connection refused` | No server on that port. Start it (`strata launch ... --port 8080`, `ollama serve`) or point `--base-url` / `llm.base_url` at the port it uses. |
+| `Model 'x' is not served by ...` / `Ollama model 'x' is not pulled` | Leave `llm.model` blank for Strata/OpenAI to use the first served model, or `ollama pull x`. |
+| `llm.context_window is 131072 but ... reports 32768 tokens per request` | The server gives each parallel slot a share of `--context`. Prompts are sized for the smaller number; relaunch with fewer `--parallel` slots or a larger `--context` for more context per call. |
+| `Cannot create output.reports_dir /mnt/nvme/...` | The example config's paths are for the dedicated box. Use `--workdir ./scan-out` (or `workdir:` in the config). |
+| `Fuzzing: OFF - ... libFuzzer` | `sudo apt install clang libclang-rt-dev` (or `libclang-rt-<N>-dev` for your clang version); `--check` repeats the test. |
+| `network: NOT isolated` warning | `sudo apt install bubblewrap`. On systems that forbid unprivileged user namespaces (some hardened kernels, containers), set `fuzzing.sandbox.network_isolation: off` knowingly, or run in a VM. |
+| `existing harness ... did not build` / few fuzz targets | `auto` mode cannot run your build system. Write a recipe and check it with `--test-build`. |
+| `No functions were extracted from the N cpp file(s)` | The tree-sitter grammar is missing: `venv/bin/pip install -r requirements.txt`. |
+| The scan stopped with exit code 7 | The model server went away. Restart it and run the printed command (the same one with `--resume`). |
+| `semgrep not found` / `cflow not found` | Optional. Install them or set `sast.semgrep.enabled: false` / `sast.cflow.enabled: false` to silence the warning. |
+| `Ignoring unknown config key ... did you mean ...` | A typo in the config; the key was ignored. |
 
 ## Configuration notes
 
@@ -318,11 +483,11 @@ finding bugs:
   ends, so this is also the longest a found crash waits to be reported.
 - `fuzzing.build`: see [Fuzz builds](#fuzz-builds).
 
-Unknown keys are reported at startup rather than silently ignored. A few
-old keys (`limits.gpu_temp_*`, `limits.ast_cache_mb`,
-`logging.progress_interval_seconds`, `target.project_type`,
-`passes.callgraph`, `llm.max_retries`) still load, so old config files
-keep working, but nothing reads them.
+Unknown keys are reported at startup, with the closest real key,
+rather than silently ignored. A few old keys (`limits.gpu_temp_*`,
+`limits.ast_cache_mb`, `target.project_type`, `passes.callgraph`,
+`llm.max_retries`) still load, so old config files keep working, but
+nothing reads them.
 
 ## Tests
 

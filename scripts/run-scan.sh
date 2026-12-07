@@ -53,7 +53,7 @@ fi
 
 if [[ ! -d "$TARGET" ]]; then
     echo "ERROR: Target is not a directory: $TARGET"
-    exit 5
+    exit 4
 fi
 TARGET="$(cd "$TARGET" && pwd)"
 

@@ -67,7 +67,8 @@ class TestConfig(unittest.TestCase):
             with open(patched, 'w') as f:
                 yaml.dump(raw, f)
             cfg = load_config(str(patched))
-            self.assertEqual(cfg.target.project_name, 'OpenBSD')
+            # No project_name in the example: the directory's name.
+            self.assertEqual(cfg.target.project_name, Path(tmpdir).name)
             # The example targets a Strata server and lets the scanner
             # discover the model; the Ollama settings keep their defaults.
             self.assertEqual(cfg.llm.backend, 'strata')
