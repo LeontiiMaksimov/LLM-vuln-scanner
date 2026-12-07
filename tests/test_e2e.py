@@ -748,6 +748,44 @@ class TestFuzzingScan(EndToEndCase):
         self.assertIn("wait", script)
         self.assertIn(cache, script)
 
+    def test_auto_mode_closure_survives_rounds_that_time_out(self):
+        """
+        A closure round that compiles more than fits in the build timeout
+        (i2pd: dozens of C++ files) keeps what it finished in the object
+        cache and is run again, instead of failing the target.
+        """
+        shutil.rmtree(self.repo)
+        names = ["f1", "f2", "f3", "f4", "f5", "f6"]
+        files = {"include/lib.h": "".join(f"int {n}(int);\n" for n in names)}
+        for n in names:
+            files[f"src/{n}.c"] = f"int {n}(int x) {{ return x + 1; }}\n"
+        files["fuzz/all_fuzz.c"] = (
+            "#include <stdint.h>\n#include <stddef.h>\n#include \"lib.h\"\n"
+            "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)\n"
+            "{ return " + " + ".join(f"{n}((int)n)" for n in names) + " == 1; }\n")
+        for name, text in files.items():
+            path = os.path.join(self.repo, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        for root, dirs, names_ in os.walk(self.repo):
+            os.chmod(root, 0o755)
+        # A compiler that takes 2 s for each project file: six of them do
+        # not fit in a 3 s build timeout, whatever the parallelism.
+        slow_cc = os.path.join(self.base, "slow-cc")
+        with open(slow_cc, "w") as f:
+            f.write('#!/bin/sh\ncase "$*" in *"/src/"*) sleep 2;; esac\n'
+                    'exec clang "$@"\n')
+        os.chmod(slow_cc, 0o755)
+        os.chmod(self.base, 0o755)
+        config = self.make_config(fuzzing={"build": {
+            "mode": "auto", "cc": slow_cc, "compile_timeout_seconds": 3}})
+        self.require_toolchain(config)
+        code = asyncio.run(scanner_main.run_test_build(config))
+        console = scanner_main.console.file.getvalue()
+        self.assertEqual(code, 0, console[-3000:])
+        self.assertIn("OK   fuzz/all_fuzz.c", console)
+
     def test_recipe_build_links_harnesses_against_the_projects_own_build(self):
         """build.mode recipe: `make` in a copy of the repo, then link."""
         self.server.stop()

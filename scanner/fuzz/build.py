@@ -90,6 +90,7 @@ class BuildResult:
     output: str = ""                 # compiler/linker output of the last attempt
     sources: list[str] = field(default_factory=list)       # root-relative
     include_dirs: list[str] = field(default_factory=list)  # root-relative
+    timed_out: bool = False
 
 
 class Builder:
@@ -404,10 +405,20 @@ class Builder:
         initial = len(compile_list)
         excluded: set[str] = set()
         result = BuildResult(False)
+        cached = self._cached_objects()
         for _ in range(MAX_CLOSURE_ROUNDS):
             result = await self._run_build(
                 work_dir, harness_path, language, compile_list, include_dirs)
             if result.ok or self.cfg.mode != "auto":
+                break
+            if result.timed_out:
+                # Objects finished before the timeout are kept in the
+                # cache: while the round gets further each time, run it
+                # again rather than give up on a large C++ closure.
+                now = self._cached_objects()
+                if now > cached:
+                    cached = now
+                    continue
                 break
             progressed = False
             for header in _MISSING_HEADER.findall(result.output):
@@ -499,7 +510,7 @@ class Builder:
             output += (f"\nbuild timed out after "
                        f"{self.cfg.compile_timeout_seconds}s")
         return BuildResult(ok, binary if ok else "", script, output,
-                           list(sources), list(include_dirs))
+                           list(sources), list(include_dirs), run.timed_out)
 
     def _write_script(self, work_dir: str, harness_path: str, language: str,
                       sources: list[str], include_dirs: list[str]) -> str:
@@ -594,6 +605,16 @@ class Builder:
         if self.cfg.mode != "auto" or not self.config.scratch_dir:
             return ""
         return os.path.join(os.path.abspath(self.config.scratch_dir), "objcache")
+
+    def _cached_objects(self) -> int:
+        cache = self.object_cache_dir()
+        try:
+            # Only finished objects: a compile killed by the timeout can
+            # leave a temporary file behind.
+            return sum(1 for name in os.listdir(cache)
+                       if name.endswith(".o")) if cache else 0
+        except OSError:
+            return 0
 
     def _object_key(self, command: list[str], path: str) -> str:
         """
