@@ -27,7 +27,6 @@
 target:
   repo_root: /path/to/your/i2pd        # <-- EDIT THIS
   project_name: "i2pd"
-  project_type: generic_cpp
   languages:
     - c
     - cpp
@@ -74,7 +73,6 @@ llm:
       top_p: 0.9
 
   max_concurrent_requests: 2
-  max_retries: 3
   retry_backoff_seconds: [2, 5, 15]
   request_timeout_seconds: 300
   keep_alive: "24h"
@@ -89,7 +87,6 @@ passes:
   inventory: true
   sast: true
   extraction: true
-  callgraph: true
 
   individual_analysis:
     enabled: true
@@ -231,16 +228,12 @@ fuzzing:
 limits:
   # 48-thread CPU - use a good chunk for the CPU-bound Phase A passes
   parser_threads: 24
-  ast_cache_mb: 20480
-  gpu_temp_pause_celsius: 85
-  gpu_temp_abort_celsius: 88
 
 # ─── Logging ─────────────────────────────────────────────────
 logging:
   level: INFO
   log_file: /var/log/vuln-scanner/i2pd-scan.log
   log_individual_findings: false
-  progress_interval_seconds: 30
 
 # ─── Debug ───────────────────────────────────────────────────
 debug:

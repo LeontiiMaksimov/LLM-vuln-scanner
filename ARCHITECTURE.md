@@ -416,6 +416,5 @@ costs context and grouping quality but not correctness of findings.
 - The stack hash is coarse by design; report-level clustering is
   coarser still.
 - Token estimates are characters / 4.
-- Several old config keys are accepted and ignored (`limits.gpu_temp_*`,
-  `limits.ast_cache_mb`, `logging.progress_interval_seconds`,
-  `target.project_type`).
+- Several old config keys are accepted and ignored
+  (`config.LEGACY_KEYS`).

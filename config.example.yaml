@@ -13,9 +13,6 @@
 target:
   repo_root: /home/user/code/openbsd-src
   project_name: "OpenBSD"
-  # Descriptive label (e.g. openbsd_kernel, generic_c, generic_cpp).
-  # Informational only: no behaviour depends on it at present.
-  project_type: openbsd_kernel
   languages:
     - c
     - cpp
@@ -101,7 +98,6 @@ llm:
       num_predict: 8192
       top_p: 0.9
 
-  max_retries: 3
   retry_backoff_seconds: [2, 5, 15]
 
   # Per-request timeout (seconds). Large prompts on a local model are
@@ -146,7 +142,6 @@ passes:
   inventory: true
   sast: true
   extraction: true
-  callgraph: true
 
   individual_analysis:
     enabled: true
@@ -384,21 +379,14 @@ output:
 
 # ─── Resource limits ──────────────────────────────────────────
 limits:
-  # Threads for SAST and tree-sitter extraction (CPU-bound).
+  # Worker processes for tree-sitter extraction (Pass 2, CPU-bound).
   parser_threads: 24
-  # The three keys below are accepted so older config files keep
-  # loading, but nothing reads them: the scanner does not monitor GPU
-  # temperature or cap its AST cache.
-  ast_cache_mb: 20480
-  gpu_temp_pause_celsius: 85
-  gpu_temp_abort_celsius: 88
 
 # ─── Logging ──────────────────────────────────────────────────
 logging:
   level: INFO
   log_file: /var/log/vuln-scanner/scanner.log
   log_individual_findings: false
-  progress_interval_seconds: 30   # accepted, currently unused
 
 # ─── Debug ────────────────────────────────────────────────────
 debug:

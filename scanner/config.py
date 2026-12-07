@@ -37,6 +37,15 @@ DEFAULT_BASE_URLS = {
     "strata": "http://127.0.0.1:8080/v1",
 }
 
+# Keys of earlier versions that nothing reads any more. Old config files
+# that set them still load; unlike other unknown keys they are not
+# reported as possible typos.
+LEGACY_KEYS = frozenset({
+    "target.project_type", "passes.callgraph", "llm.max_retries",
+    "limits.ast_cache_mb", "limits.gpu_temp_pause_celsius",
+    "limits.gpu_temp_abort_celsius", "logging.progress_interval_seconds",
+})
+
 # The roles an LLM call can have. Each can be routed to its own endpoint
 # via llm.roles.<role>; unlisted roles use the top-level llm settings.
 LLM_ROLES = ("analysis", "judge", "harness", "crash_triage")
@@ -46,7 +55,6 @@ LLM_ROLES = ("analysis", "judge", "harness", "crash_triage")
 class TargetConfig:
     repo_root: str
     project_name: str = "Unknown"
-    project_type: str = "generic_c"
     languages: list[str] = field(default_factory=lambda: ["c"])
 
     def __post_init__(self):
@@ -126,7 +134,6 @@ class LLMConfig:
     extra_body: dict = field(default_factory=dict)
     sampling: dict[str, SamplingConfig] = field(default_factory=dict)
     max_concurrent_requests: int = 3
-    max_retries: int = 3
     retry_backoff_seconds: list[int] = field(default_factory=lambda: [2, 5, 15])
     request_timeout_seconds: int = 300
     # Keep model loaded in VRAM between requests (Ollama-specific).
@@ -273,7 +280,6 @@ class PassesConfig:
     inventory: bool = True
     sast: bool = True
     extraction: bool = True
-    callgraph: bool = True
     individual_analysis: IndividualAnalysisConfig = field(default_factory=IndividualAnalysisConfig)
     grouped_analysis: GroupedAnalysisConfig = field(default_factory=GroupedAnalysisConfig)
     architecture_analysis: bool = True
@@ -351,10 +357,7 @@ class OutputConfig:
 
 @dataclass
 class LimitsConfig:
-    parser_threads: int = 8
-    ast_cache_mb: int = 20480
-    gpu_temp_pause_celsius: int = 85
-    gpu_temp_abort_celsius: int = 88
+    parser_threads: int = 8         # worker processes for Pass 2
 
 
 @dataclass
@@ -362,7 +365,6 @@ class LoggingConfig:
     level: str = "INFO"
     log_file: str = "/var/log/vuln-scanner/scanner.log"
     log_individual_findings: bool = False
-    progress_interval_seconds: int = 30
 
 
 @dataclass
@@ -606,10 +608,11 @@ def _build_dataclass(cls, data: Optional[dict], path: str = ""):
 
     unknown = sorted(set(data) - set(hints))
     for key in unknown:
-        logger.warning(
-            "Ignoring unknown config key '%s%s'",
-            f"{path}." if path else "", key,
-        )
+        dotted = f"{path}.{key}" if path else key
+        if dotted in LEGACY_KEYS:
+            logger.info("Config key '%s' has no effect any more; it can be removed", dotted)
+        else:
+            logger.warning("Ignoring unknown config key '%s'", dotted)
 
     for name, field_type in hints.items():
         if name not in data:

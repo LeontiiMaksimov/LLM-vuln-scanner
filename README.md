@@ -320,8 +320,9 @@ finding bugs:
 
 Unknown keys are reported at startup rather than silently ignored. A few
 old keys (`limits.gpu_temp_*`, `limits.ast_cache_mb`,
-`logging.progress_interval_seconds`, `target.project_type`) are accepted
-for compatibility but nothing reads them.
+`logging.progress_interval_seconds`, `target.project_type`,
+`passes.callgraph`, `llm.max_retries`) still load, so old config files
+keep working, but nothing reads them.
 
 ## Tests
 

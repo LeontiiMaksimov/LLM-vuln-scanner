@@ -183,12 +183,14 @@ class TestConfigCompatibility(unittest.TestCase):
         self.assertEqual(cfg.llm.json_mode, "on")
         self.assertEqual(cfg.fuzzing.slice_seconds, 600)
 
-    def test_unknown_keys_warn_instead_of_vanishing(self):
+    def test_legacy_keys_still_load_without_a_typo_warning(self):
         from scanner.config import load_config
-        with self.assertLogs("scanner.config", level="WARNING") as logs:
-            load_config(self.write({"target": {"repo_root": "/tmp"},
-                                    "fuzzing": {"slice_secs": 5}}))
-        self.assertIn("slice_secs", "\n".join(logs.output))
+        with self.assertNoLogs("scanner.config", level="WARNING"):
+            cfg = load_config(self.write({
+                "target": {"repo_root": "/tmp", "project_type": "generic_c"},
+                "limits": {"ast_cache_mb": 1, "parser_threads": 3},
+                "passes": {"callgraph": True}}))
+        self.assertEqual(cfg.limits.parser_threads, 3)
 
     def test_workdir_relocates_every_output(self):
         from scanner.config import apply_workdir, load_config
