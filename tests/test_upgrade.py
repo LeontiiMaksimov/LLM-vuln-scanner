@@ -1325,6 +1325,38 @@ class TestCrashDeduplication(unittest.TestCase):
         self.assertEqual(len(finding), 1)
         self.assertEqual(finding[0]["evidence_tier"], "executed_check")
 
+    def test_crash_bound_target_keeps_running_while_it_finds_new_crashes(self):
+        from scanner.fuzz.runner import SliceResult
+        target_id, path = next(iter(self.inputs.items()))
+        work = os.path.dirname(path)
+        with open(os.path.join(work, "fuzzer"), "w") as f:
+            f.write("placeholder: the scripted runner never executes it")
+
+        def crash_bound_slice():
+            artifact = os.path.join(work, "artifacts-crash")
+            with open(artifact, "wb") as f:
+                f.write(b"BBBB")
+
+            async def run_slice(work_dir, seconds, **kwargs):
+                return SliceResult(seconds=1.0, coverage=10, features=20,
+                                   artifacts=[artifact], saturated=True)
+            self.lane.runner.run_slice = run_slice
+
+        def status():
+            return self.db.execute(
+                "SELECT status FROM fuzz_targets WHERE id = ?", (target_id,)).fetchone()[0]
+
+        # First slice: saturated, but the crash is new -> another slice.
+        crash_bound_slice()
+        asyncio.run(self.lane._fuzz(target_id))
+        self.assertEqual(status(), "ready")
+        self.assertEqual(len(self.crashes()), 1)
+        # Second slice: the same crash again and nothing new -> retired.
+        crash_bound_slice()
+        asyncio.run(self.lane._fuzz(target_id))
+        self.assertEqual(status(), "saturated")
+        self.assertEqual(len(self.crashes()), 1)
+
     def test_a_failure_while_processing_does_not_poison_the_stack_hash(self):
         target_id, path = next(iter(self.inputs.items()))
         self.runner.fail_minimize = True

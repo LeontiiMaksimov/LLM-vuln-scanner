@@ -117,7 +117,8 @@ Fuzzing time is handed out in slices (`slice_seconds`) from a pool of
 
 - **ready** again if it found new coverage,
 - **plateau** if no new coverage for `plateau_seconds`,
-- **saturated** if it keeps producing the same shallow crash,
+- **saturated** if it is crash-bound and the slice produced no crash
+  that had not been seen before (while it does, it stays ready),
 - **exhausted** at `max_seconds_per_target`.
 
 A free worker takes, in this order: trigger inputs for a hypothesis on

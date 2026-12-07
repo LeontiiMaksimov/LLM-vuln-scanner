@@ -920,20 +920,27 @@ class FuzzLane:
         self.stats["slices"] += 1
         self.stats["fuzz_seconds"] += result.seconds
 
+        new_crashes = 0
         for artifact in await self._distinct_crash_inputs(target, result.artifacts):
             if self._stop:
                 break
-            await self._process_crash_input(target_id, artifact, origin="fuzz")
+            if await self._process_crash_input(
+                    target_id, artifact, origin="fuzz") is not None:
+                new_crashes += 1
 
         total_seconds = target["fuzz_seconds"] + result.seconds
         if result.failed:
             status, note = "error", _tail(result.output_tail, 800)
-        elif result.saturated:
+        elif result.saturated and not new_crashes:
             status, note = "saturated", (
                 "fuzzing keeps hitting the same shallow crash; fix it (or "
                 "the harness) to get deeper")
         elif total_seconds >= self.cfg.max_seconds_per_target:
             status, note = "exhausted", None
+        elif result.saturated:
+            # Crash-bound, but this slice still turned up a crash not
+            # seen before: another slice may turn up one more.
+            status, note = "ready", None
         elif result.plateaued:
             status, note = "plateau", None
         else:

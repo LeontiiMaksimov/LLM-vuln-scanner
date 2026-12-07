@@ -332,10 +332,10 @@ python -m unittest tests.test_scanner tests.test_upgrade tests.test_e2e
 | Module | Tests | What |
 |---|---|---|
 | `tests.test_scanner` | 45 | the original unit tests: config, schema, gitignore, cflow parsing, prompts, dedup, risk patterns, reporter |
-| `tests.test_upgrade` | 90 | backends over HTTP against the fake server, retry and outage handling, schema migration, evidence tiers, prioritisation, context assembly, the judge's refutation rule, report ordering and clustering, sanitizer parsing, harness parsing, sandbox, crash deduplication, toolchain detection, CLI |
+| `tests.test_upgrade` | 91 | backends over HTTP against the fake server, retry and outage handling, schema migration, evidence tiers, prioritisation, context assembly, the judge's refutation rule, report ordering and clustering, sanitizer parsing, harness parsing, sandbox, crash deduplication, toolchain detection, CLI |
 | `tests.test_e2e` | 14 | whole scans of `tests/fixtures/vulnparse`: 10 LLM-only, 4 with real clang/libFuzzer |
 
-No GPU, model or network is needed. The whole suite takes about two
+No GPU, model or network is needed. The whole suite takes about two and a half
 minutes, nearly all of it the real fuzzing runs.
 
 The four fuzzing tests are skipped, with the reason, when clang,
@@ -395,9 +395,10 @@ tests/
   for most real projects.
 - A crash is processed when its fuzzing slice ends, not the moment
   libFuzzer writes it.
-- A target that keeps hitting the same shallow crash is retired
-  ("saturated"): libFuzzer cannot get past it until it is fixed. Deeper
-  bugs behind it are not found by that target.
+- A target that keeps hitting shallow crashes is given further slices
+  only while each slice turns up a crash not seen before; after that it
+  is retired ("saturated"). Deeper bugs behind a shallow one are not
+  found by that target until the shallow one is fixed.
 - When LLM analysis finishes, every fuzz target that has not run yet
   gets one slice and the scan moves on. `--fuzz-only --resume` continues
   fuzzing afterwards for as long as targets keep finding coverage.

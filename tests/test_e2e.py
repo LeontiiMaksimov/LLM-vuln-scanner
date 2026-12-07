@@ -580,18 +580,25 @@ class TestFuzzingScan(EndToEndCase):
         tree = os.path.join(self.workdir, "fuzz", "build-tree")
         self.assertTrue(os.path.isfile(os.path.join(tree, "libvp.a")))
 
+        # Which planted bug a few seconds of fuzzing reaches first varies;
+        # that it reaches one, in code built by the recipe, must not.
         findings = self.report()["findings"]
-        entry = self.entry_for(findings, "vp_parse_name")
-        self.assertEqual(entry["evidence_tier"], "crash_reproduced")
-        # Frames from the build copy are mapped back to repository paths.
-        self.assertEqual(entry["file_path"], "src/vp_parse.c")
+        self.assertTrue(findings)
+        planted = {"vp_parse_name": "src/vp_parse.c", "vp_parse_tag": "src/vp_parse.c",
+                   "vp_checksum": "src/vp_util.c"}
+        for entry in findings:
+            self.assertEqual(entry["evidence_tier"], "crash_reproduced")
+            # Frames from the build copy are mapped back to repository paths.
+            self.assertEqual(entry["file_path"], planted.get(entry["function_name"]), entry)
+        entry = findings[0]
         build_script = Path(
             self.workdir, "fuzz", "targets", entry["crash"]["target_name"],
             "build.sh").read_text()
         self.assertIn("libvp.a", build_script)
         self.assertNotIn("vp_parse.c", build_script)     # not compiled a second time
         result = self.run_reproducer(entry["crash"]["repro_command"])
-        self.assertIn("AddressSanitizer", result.stdout + result.stderr)
+        self.assertRegex(result.stdout + result.stderr,
+                         "AddressSanitizer|UndefinedBehaviorSanitizer|runtime error")
 
     def test_failing_build_recipe_is_an_error_in_fuzz_only_mode(self):
         self.server.stop()
