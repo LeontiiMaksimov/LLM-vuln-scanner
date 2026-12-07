@@ -1,41 +1,69 @@
 """
 reporter.py - Pass 8: Report generation in SARIF, HTML, and JSON.
 
-WHAT THIS DOES:
-    Reads verified findings from the database and generates output files
-    in three formats:
+WHAT A REPORT IS FOR
+    The first screen must answer "did the scan find a real bug, and how
+    do I see it happen?". So findings are ordered by how strongly they
+    are supported, then by severity:
 
-    SARIF: Standard format for tool integration (GitHub Code Scanning,
-        VS Code, Azure DevOps, etc.). The canonical machine-readable format.
-    HTML: Human-friendly browseable report with severity breakdown, code
-        snippets, and filtering.
-    JSON: Raw findings dump for downstream processing/scripting.
+        1. crash_reproduced  a sanitizer crash, with the input and the
+                             exact command that reproduces it
+        2. executed_check    an executed run supports it (see evidence.py)
+        3. judge_confirmed   argued and judge-confirmed, never executed
+        4. unverified        model output nobody has checked
 
-REPORT INCLUSION CRITERIA:
-    Only findings with verification_status in {CONFIRMED, LIKELY_TRUE,
-    UNCERTAIN} are included. FALSE_POSITIVE and LIKELY_FALSE are filtered
-    out. PARSE_ERROR findings get a warning but are still included.
+    A reproduced crash is rendered first, in its own section, in all
+    three formats.
 
-DEDUPLICATION:
-    Same file + line + CWE = duplicate. We keep the highest-confidence
-    finding and merge cross-reference flags from duplicates.
+WHAT IS INCLUDED
+    - Everything with execution evidence (tiers 1-2), whatever a judge
+      said about it.
+    - Findings the judge kept (CONFIRMED, LIKELY_TRUE, UNCERTAIN) and
+      findings whose judge call failed (PARSE_ERROR).
+    - Findings not judged yet. Interim reports are written while the
+      scan runs, and an interrupted scan must not hide what it found;
+      these are listed last, as unverified.
+    Findings the judge refuted (FALSE_POSITIVE, LIKELY_FALSE) are left
+    out unless execution confirmed them.
+
+ONE ROOT CAUSE, ONE ENTRY
+    Several lenses, the variant pass and the fuzzer report the same
+    defect. Findings are clustered: everything tied to one crash is one
+    entry; otherwise findings on the same function in the same CWE
+    family are one entry (evidence.cluster_key). The entry shows the
+    best-supported member and lists the others.
+
+FILES
+    <project>_<timestamp>.{html,json,sarif}   final reports
+    <project>_latest.{html,json,sarif}        rewritten during the scan
+    <project>_artifacts/crash_<id>/           reproducer input, sanitizer
+                                              log, harness, build script
 """
 
 from __future__ import annotations
+import hashlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 
+from scanner import __version__
 from scanner.config import Config
+from scanner.evidence import (
+    REPORTABLE_VERDICTS, SEVERITY_RANK, TIER_CRASH, TIER_EXECUTED, TIER_JUDGE,
+    TIER_LABELS, TIER_RANK, TIER_UNVERIFIED, TIERS, cluster_key,
+    parse_line_range,
+)
 
 
 logger = logging.getLogger(__name__)
 
+TOOL_NAME = "gemma4-vuln-scanner"
 
 # Severity to SARIF level mapping
 SARIF_LEVELS = {
@@ -45,25 +73,100 @@ SARIF_LEVELS = {
     'LOW': 'note',
 }
 
+# SARIF "rank" (0-100, priority for triage) by evidence tier; severity
+# moves a result within its tier's band.
+_TIER_RANK_BASE = {
+    TIER_CRASH: 90.0, TIER_EXECUTED: 70.0, TIER_JUDGE: 40.0, TIER_UNVERIFIED: 10.0,
+}
 
-def _fetch_reportable_findings(db: sqlite3.Connection) -> list[dict]:
-    """
-    Fetch all findings that should appear in the report.
-    Includes deduplication by (file, line, cwe).
-    """
-    cursor = db.cursor()
 
-    # Pull findings with all needed context for the report
-    rows = cursor.execute(
+# ─── Collecting what to report ───────────────────────────────
+
+def _severity(f: dict) -> str:
+    severity = (f.get('adjusted_severity') or f.get('severity') or 'MEDIUM').upper()
+    return severity if severity in SEVERITY_RANK else 'MEDIUM'
+
+
+def _confidence(f: dict) -> int:
+    value = f.get('adjusted_confidence')
+    if value is None:
+        value = f.get('confidence')
+    return int(value or 0)
+
+
+def _strength(f: dict) -> tuple:
+    """Sort key: better-supported, more severe, more confident first."""
+    return (
+        TIER_RANK.get(f.get('evidence_tier'), 0),
+        1 if f.get('origin') == 'fuzz' else 0,
+        SEVERITY_RANK[_severity(f)],
+        _confidence(f),
+        -int(f.get('id') or 0),
+    )
+
+
+def _hexdump(data: bytes, limit: int = 256) -> str:
+    lines = []
+    for offset in range(0, min(len(data), limit), 16):
+        chunk = data[offset:offset + 16]
+        hexpart = ' '.join(f'{b:02x}' for b in chunk)
+        text = ''.join(chr(b) if 32 <= b < 127 else '.' for b in chunk)
+        lines.append(f"{offset:08x}  {hexpart:<47}  |{text}|")
+    if len(data) > limit:
+        lines.append(f"... ({len(data)} bytes total)")
+    return "\n".join(lines) or "(empty input)"
+
+
+def _load_crashes(db: sqlite3.Connection) -> dict[int, dict]:
+    """All fuzz crashes with their target, keyed by crash id."""
+    cursor = db.execute(
+        """
+        SELECT c.id, c.stack_hash, c.bug_type, c.access, c.summary, c.frames,
+               c.top_function, c.top_file, c.top_line, c.status,
+               c.repro_runs, c.repro_successes, c.reproducer_path,
+               c.input_size, c.sanitizer_report, c.repro_command,
+               c.triage_verdict, c.triage_reasoning, c.triaged_by,
+               c.duplicate_count, c.finding_id,
+               t.name AS target_name, t.kind AS target_kind,
+               t.work_dir, t.source_path AS harness_source_path,
+               t.build_command
+        FROM fuzz_crashes c JOIN fuzz_targets t ON c.target_id = t.id
+        """
+    )
+    columns = [d[0] for d in cursor.description]
+    crashes = {}
+    for row in cursor.fetchall():
+        crash = dict(zip(columns, row))
+        try:
+            crash['frames'] = json.loads(crash['frames'] or '[]')
+        except json.JSONDecodeError:
+            crash['frames'] = []
+        crashes[crash['id']] = crash
+    return crashes
+
+
+def fetch_report(db: sqlite3.Connection) -> list[dict]:
+    """
+    The report's entries: reportable findings clustered by root cause,
+    strongest evidence first. Each entry is the best-supported finding of
+    its cluster plus:
+
+        evidence_tier   the strongest tier in the cluster
+        members         [{id, lens, origin, cwe, verification_status}, ...]
+        crash           fuzz crash details (dict) or None
+    """
+    cursor = db.execute(
         """
         SELECT
             lf.id, lf.pass_number, lf.lens, lf.cwe,
             lf.severity, lf.confidence, lf.description,
             lf.exploitation_scenario, lf.suggested_fix,
-            lf.affected_lines,
+            lf.affected_lines, lf.evidence AS vulnerable_code,
             lf.verification_status, lf.verification_reasoning,
             lf.adjusted_severity, lf.adjusted_confidence,
             lf.confirmed_by_sast, lf.confirmed_by_multiple_lenses,
+            lf.origin, lf.evidence_tier, lf.crash_id, lf.quote_verified,
+            lf.parent_finding_id,
             f.name AS function_name, f.start_line, f.end_line,
             fi.path AS file_path,
             fg.group_type
@@ -71,194 +174,411 @@ def _fetch_reportable_findings(db: sqlite3.Connection) -> list[dict]:
         LEFT JOIN functions f ON lf.function_id = f.id
         LEFT JOIN files fi ON f.file_id = fi.id
         LEFT JOIN function_groups fg ON lf.group_id = fg.id
-        WHERE lf.verification_status IN
-              ('CONFIRMED', 'LIKELY_TRUE', 'UNCERTAIN', 'PARSE_ERROR')
         """
-    ).fetchall()
+    )
+    columns = [d[0] for d in cursor.description]
+    crashes = _load_crashes(db)
 
-    # Convert to dicts and dedupe
-    findings_by_key: dict[tuple, dict] = {}
+    reportable = []
+    for row in cursor.fetchall():
+        f = dict(zip(columns, row))
+        executed = f['evidence_tier'] in (TIER_CRASH, TIER_EXECUTED)
+        status = f['verification_status']
+        if executed or status is None or status in REPORTABLE_VERDICTS:
+            reportable.append(f)
 
-    for row in rows:
-        finding = dict(row)
-        # Dedup key: (file_path, function_name, cwe, severity)
-        key = (
-            finding.get('file_path') or '',
-            finding.get('function_name') or '',
-            finding.get('cwe') or '',
-            finding.get('adjusted_severity') or finding.get('severity') or '',
-        )
+    def own_key(f: dict) -> tuple:
+        if f['function_name']:
+            return cluster_key(f['file_path'], f['function_name'], f['cwe'])
+        if f['crash_id'] is not None:
+            return ('crash', f['crash_id'])
+        return ('finding', f['id'])         # nothing to cluster on
 
-        existing = findings_by_key.get(key)
-        if existing is None:
-            findings_by_key[key] = finding
-        else:
-            # Keep the one with higher adjusted_confidence
-            existing_conf = existing.get('adjusted_confidence') or 0
-            new_conf = finding.get('adjusted_confidence') or 0
-            if new_conf > existing_conf:
-                findings_by_key[key] = finding
+    # A crash's own finding decides where the crash belongs; LLM findings
+    # the crash confirmed follow it there, even when they sit one frame
+    # up the stack or name a different (compatible) CWE.
+    crash_cluster = {
+        f['crash_id']: own_key(f) for f in reportable
+        if f['origin'] == 'fuzz' and f['crash_id'] in crashes
+    }
+    clusters: dict[tuple, list[dict]] = defaultdict(list)
+    for f in reportable:
+        clusters[crash_cluster.get(f['crash_id']) or own_key(f)].append(f)
 
-            # Merge cross-reference flags
-            findings_by_key[key]['confirmed_by_sast'] = max(
-                existing.get('confirmed_by_sast', 0) or 0,
-                finding.get('confirmed_by_sast', 0) or 0,
-            )
-            findings_by_key[key]['confirmed_by_multiple_lenses'] = max(
-                existing.get('confirmed_by_multiple_lenses', 0) or 0,
-                finding.get('confirmed_by_multiple_lenses', 0) or 0,
-            )
+    entries = []
+    for members in clusters.values():
+        members.sort(key=_strength, reverse=True)
+        entry = dict(members[0])
+        entry['confirmed_by_sast'] = max(m['confirmed_by_sast'] or 0 for m in members)
+        entry['confirmed_by_multiple_lenses'] = int(
+            any(m['confirmed_by_multiple_lenses'] for m in members)
+            or len({m['lens'] for m in members if m['origin'] == 'llm'}) > 1)
+        entry['members'] = [
+            {'id': m['id'], 'lens': m['lens'], 'origin': m['origin'],
+             'cwe': m['cwe'], 'verification_status': m['verification_status']}
+            for m in members
+        ]
+        entry['crash'] = crashes.get(entry['crash_id']) if entry['crash_id'] else None
+        # The same defect reached through other harnesses or call paths.
+        entry['other_crashes'] = [
+            {k: crashes[cid].get(k) for k in
+             ('id', 'target_name', 'target_kind', 'summary', 'repro_command')}
+            for cid in dict.fromkeys(
+                m['crash_id'] for m in members
+                if m['crash_id'] in crashes and m['crash_id'] != entry['crash_id'])
+        ]
+        # A fuzz finding names no function when the stack could not be
+        # mapped to the index; fall back to what the sanitizer said.
+        crash = entry['crash']
+        if crash and not entry.get('file_path'):
+            entry['file_path'] = crash.get('top_file')
+            entry['function_name'] = crash.get('top_function')
+            entry['start_line'] = entry['end_line'] = crash.get('top_line')
+        # The exploitation narrative of an LLM member is worth keeping
+        # next to a crash whose own text is the sanitizer's.
+        if entry['origin'] == 'fuzz':
+            for m in members[1:]:
+                if m['origin'] != 'fuzz' and m.get('exploitation_scenario'):
+                    entry['llm_analysis'] = {
+                        'finding_id': m['id'], 'description': m['description'],
+                        'exploitation_scenario': m['exploitation_scenario'],
+                        'suggested_fix': m.get('suggested_fix'),
+                    }
+                    if not entry.get('suggested_fix'):
+                        entry['suggested_fix'] = m.get('suggested_fix')
+                    break
+        entries.append(entry)
 
-    return list(findings_by_key.values())
+    entries.sort(key=_strength, reverse=True)
+    return entries
+
+
+def _fetch_reportable_findings(db: sqlite3.Connection) -> list[dict]:
+    """Kept for callers of the v1 name; see fetch_report."""
+    return fetch_report(db)
+
+
+def _discarded_crashes(db: sqlite3.Connection) -> list[dict]:
+    """Crashes the fuzzing lane saw and decided not to report, with why."""
+    return [
+        c for c in _load_crashes(db).values()
+        if c['status'] in ('harness_fault', 'flaky', 'ignored')
+    ]
+
+
+def scan_overview(db: sqlite3.Connection) -> dict:
+    """How far the scan got - shown on every report so that an interim
+    or interrupted report cannot be mistaken for a complete one."""
+    def count(sql: str, *args) -> int:
+        return db.execute(sql, args).fetchone()[0]
+
+    function_states = dict(db.execute(
+        "SELECT scan_status, COUNT(*) FROM functions GROUP BY scan_status").fetchall())
+    targets = defaultdict(int)
+    for kind, status, n in db.execute(
+            "SELECT kind, status, COUNT(*) FROM fuzz_targets GROUP BY kind, status"):
+        targets[status] += n
+    fuzz = db.execute(
+        "SELECT COALESCE(SUM(fuzz_seconds), 0), COALESCE(SUM(executions), 0) "
+        "FROM fuzz_targets").fetchone()
+    run = db.execute(
+        "SELECT status FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()
+    return {
+        'run_status': run[0] if run else 'unknown',
+        'functions_total': sum(function_states.values()),
+        'functions_analyzed': function_states.get('complete', 0),
+        'functions_pending': function_states.get('pending', 0)
+        + function_states.get('analyzing', 0),
+        'functions_failed': function_states.get('error', 0),
+        'findings_raw': count("SELECT COUNT(*) FROM llm_findings"),
+        'findings_refuted': count(
+            "SELECT COUNT(*) FROM llm_findings WHERE verification_status IN "
+            "('FALSE_POSITIVE', 'LIKELY_FALSE') AND evidence_tier NOT IN (?, ?)",
+            TIER_CRASH, TIER_EXECUTED),
+        'findings_unjudged': count(
+            "SELECT COUNT(*) FROM llm_findings WHERE verification_status IS NULL"),
+        'fuzz_targets': dict(targets),
+        'fuzz_cpu_seconds': round(fuzz[0], 1),
+        'fuzz_executions': int(fuzz[1]),
+        'crashes_reproduced': count(
+            "SELECT COUNT(*) FROM fuzz_crashes WHERE status = 'reproduced'"),
+        'crashes_discarded': count(
+            "SELECT COUNT(*) FROM fuzz_crashes WHERE status IN "
+            "('harness_fault', 'flaky', 'ignored')"),
+    }
+
+
+# ─── Crash artefacts ─────────────────────────────────────────
+
+def _harness_path(crash: dict, repo_root: str) -> Optional[str]:
+    if crash.get('target_kind') == 'existing' and crash.get('harness_source_path'):
+        path = os.path.join(repo_root, crash['harness_source_path'])
+        return path if os.path.isfile(path) else None
+    for name in ('harness.c', 'harness.cpp'):
+        path = os.path.join(crash.get('work_dir') or '', name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def export_crash_artifacts(entries: list[dict], artifacts_dir: str,
+                           repo_root: str) -> None:
+    """
+    Copy what is needed to reproduce each reported crash next to the
+    report: the crashing input, the sanitizer log, the harness and the
+    build script. The scratch directory is the fast way to reproduce
+    (the binary is there); these copies survive its cleanup.
+
+    Adds crash['artifacts'] = {name: path} to each entry that has a crash.
+    """
+    for entry in entries:
+        crash = entry.get('crash')
+        if not crash:
+            continue
+        out_dir = os.path.join(artifacts_dir, f"crash_{crash['id']}")
+        artifacts: dict[str, str] = {}
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            sources = {'input': crash.get('reproducer_path')}
+            harness = _harness_path(crash, repo_root)
+            if harness:
+                sources['harness' + os.path.splitext(harness)[1]] = harness
+            build_script = os.path.join(crash.get('work_dir') or '', 'build.sh')
+            if os.path.isfile(build_script):
+                sources['build.sh'] = build_script
+            for name, src in sources.items():
+                if not src or not os.path.isfile(src):
+                    continue
+                dst = os.path.join(out_dir, name)
+                if not os.path.isfile(dst) or \
+                        os.path.getmtime(dst) < os.path.getmtime(src):
+                    shutil.copyfile(src, dst)
+                artifacts[name] = dst
+            log_path = os.path.join(out_dir, 'sanitizer.log')
+            with open(log_path, 'w') as f:
+                f.write(crash.get('sanitizer_report') or '')
+            artifacts['sanitizer.log'] = log_path
+
+            readme = os.path.join(out_dir, 'REPRODUCE.txt')
+            with open(readme, 'w') as f:
+                f.write(_reproduce_text(entry, crash, artifacts))
+            artifacts['REPRODUCE.txt'] = readme
+        except OSError as e:
+            logger.warning("Could not export artefacts of crash %s: %s", crash['id'], e)
+        crash['artifacts'] = artifacts
+
+        input_path = artifacts.get('input') or crash.get('reproducer_path')
+        try:
+            with open(input_path, 'rb') as f:
+                crash['input_hexdump'] = _hexdump(f.read(4096))
+        except (OSError, TypeError):
+            crash['input_hexdump'] = None
+
+
+def _reproduce_text(entry: dict, crash: dict, artifacts: dict) -> str:
+    lines = [
+        f"{crash.get('summary') or crash.get('bug_type')}",
+        "",
+        f"Location:  {entry.get('file_path') or '?'}:{crash.get('top_line') or '?'}"
+        f"  in {crash.get('top_function') or '?'}()",
+        f"Fuzz target: {crash.get('target_name')} "
+        f"({'harness from the repository' if crash.get('target_kind') == 'existing' else 'model-written harness'})",
+        f"Reproduced: {crash.get('repro_successes')}/{crash.get('repro_runs')} runs",
+        "",
+        "1. Reproduce with the binary the scanner built (while the scratch",
+        "   directory still exists):",
+        "",
+        f"     {crash.get('repro_command')}",
+        "",
+    ]
+    if 'build.sh' in artifacts:
+        lines += [
+            "2. Rebuild from source and reproduce, in this directory. build.sh",
+            "   is the exact build the scanner ran; it compiles the harness next",
+            "   to it against the source tree, which it names by absolute path",
+            "   (edit that path if the tree has moved):",
+            "",
+            "     sh build.sh && ./fuzzer input",
+            "",
+        ]
+    elif crash.get('build_command'):
+        lines += ["2. The fuzz target was built with:", "",
+                  f"     {crash['build_command']}", ""]
+    lines += [
+        "Files here:",
+        "  input          the crashing input (minimised when that kept the crash)",
+        "  sanitizer.log  the sanitizer's report from a reproduction run",
+        "  harness.*      the fuzz harness that feeds the input to the code",
+        "",
+        "This is a crash reproducer for fixing the bug. Whether and how the",
+        "bug is exploitable has not been assessed by executing anything.",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 # ─── SARIF output ────────────────────────────────────────────
 
-def generate_sarif(
-    db: sqlite3.Connection,
-    output_path: str,
-    project_name: str,
-    repo_root: str,
-) -> int:
-    """
-    Generate SARIF 2.1.0 output. Returns count of findings written.
+def _region(f: dict) -> dict:
+    """Best line range: the lines the finding names if they fall inside
+    the function, else the function."""
+    start, end = f.get('start_line'), f.get('end_line')
+    crash = f.get('crash')
+    if crash and crash.get('top_line') and f.get('origin') == 'fuzz':
+        return {"startLine": int(crash['top_line'])}
+    named = parse_line_range(f.get('affected_lines'))
+    if named and start and end and start <= named[0] <= named[1] <= end:
+        return {"startLine": named[0], "endLine": named[1]}
+    region = {"startLine": int(start or 1)}
+    if end and end >= region["startLine"]:
+        region["endLine"] = int(end)
+    return region
 
-    SARIF spec: https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html
-    """
-    findings = _fetch_reportable_findings(db)
 
-    # Build the rules registry (one per unique CWE)
+def _sarif_rank(f: dict) -> float:
+    base = _TIER_RANK_BASE.get(f.get('evidence_tier'), 10.0)
+    return round(base + SEVERITY_RANK[_severity(f)] * 2.0, 1)
+
+
+def _fingerprint(f: dict) -> str:
+    crash = f.get('crash')
+    if crash:
+        basis = f"crash:{crash['stack_hash']}"
+    else:
+        basis = "|".join(str(part) for part in cluster_key(
+            f.get('file_path'), f.get('function_name'), f.get('cwe'))) \
+            or f"finding:{f['id']}"
+    return hashlib.sha256(basis.encode()).hexdigest()[:32]
+
+
+def build_sarif(entries: list[dict], project_name: str, repo_root: str) -> dict:
     rules: dict[str, dict] = {}
-    for f in findings:
-        cwe = f.get('cwe') or 'UNKNOWN'
-        if cwe not in rules:
-            rules[cwe] = {
-                "id": cwe,
-                "name": cwe,
-                "shortDescription": {"text": cwe},
-                "defaultConfiguration": {
-                    "level": SARIF_LEVELS.get(
-                        f.get('adjusted_severity') or f.get('severity'),
-                        'warning'
-                    )
-                },
-                "helpUri": (
-                    f"https://cwe.mitre.org/data/definitions/{cwe.replace('CWE-', '')}.html"
-                    if cwe.startswith('CWE-') else None
-                ),
-            }
-
-    # Build results
     results = []
-    for f in findings:
+    for f in entries:
         cwe = f.get('cwe') or 'UNKNOWN'
-        severity = f.get('adjusted_severity') or f.get('severity') or 'MEDIUM'
+        severity = _severity(f)
+        if cwe not in rules:
+            rule = {
+                "id": cwe, "name": cwe,
+                "shortDescription": {"text": cwe},
+                "defaultConfiguration": {"level": SARIF_LEVELS.get(severity, 'warning')},
+            }
+            if cwe.startswith('CWE-') and cwe[4:].isdigit():
+                rule["helpUri"] = f"https://cwe.mitre.org/data/definitions/{cwe[4:]}.html"
+            rules[cwe] = rule
 
+        tier = f.get('evidence_tier') or TIER_UNVERIFIED
+        crash = f.get('crash')
+        text = f.get('description') or 'No description provided'
+        if crash:
+            text = (f"[REPRODUCED CRASH] {text}\n"
+                    f"Reproduce: {crash.get('repro_command')}")
+        properties = {
+            "evidence_tier": tier,
+            "evidence": TIER_LABELS.get(tier, tier),
+            "severity": severity,
+            "confidence": _confidence(f),
+            "verification_status": f.get('verification_status'),
+            "origin": f.get('origin'),
+            "lens": f.get('lens'),
+            "pass_number": f.get('pass_number'),
+            "confirmed_by_sast": bool(f.get('confirmed_by_sast')),
+            "confirmed_by_multiple_lenses": bool(f.get('confirmed_by_multiple_lenses')),
+            "exploitation_scenario": f.get('exploitation_scenario'),
+            "suggested_fix": f.get('suggested_fix'),
+            "merged_finding_ids": [m['id'] for m in f.get('members', [])],
+        }
+        if crash:
+            properties.update({
+                "reproduce_command": crash.get('repro_command'),
+                "reproducer_path": (crash.get('artifacts') or {}).get('input')
+                or crash.get('reproducer_path'),
+                "reproducer_size": crash.get('input_size'),
+                "reproduced_runs": f"{crash.get('repro_successes')}/{crash.get('repro_runs')}",
+                "sanitizer_summary": crash.get('summary'),
+                "fuzz_target": crash.get('target_name'),
+                "harness_origin": crash.get('target_kind'),
+                "harness_triage": crash.get('triage_verdict'),
+            })
         result = {
             "ruleId": cwe,
             "level": SARIF_LEVELS.get(severity, 'warning'),
-            "message": {
-                "text": f.get('description') or 'No description provided',
-            },
-            "properties": {
-                "severity": severity,
-                "confidence": f.get('adjusted_confidence') or f.get('confidence'),
-                "verification_status": f.get('verification_status'),
-                "lens": f.get('lens'),
-                "pass_number": f.get('pass_number'),
-                "confirmed_by_sast": bool(f.get('confirmed_by_sast')),
-                "confirmed_by_multiple_lenses": bool(
-                    f.get('confirmed_by_multiple_lenses')
-                ),
-                "exploitation_scenario": f.get('exploitation_scenario'),
-                "suggested_fix": f.get('suggested_fix'),
-            },
+            "rank": _sarif_rank(f),
+            "message": {"text": text},
+            "partialFingerprints": {"rootCause/v1": _fingerprint(f)},
+            "properties": {k: v for k, v in properties.items() if v is not None},
         }
-
-        # Location info (only if we have a file path)
         if f.get('file_path'):
             result["locations"] = [{
                 "physicalLocation": {
-                    "artifactLocation": {
-                        "uri": f['file_path'],
-                        "uriBaseId": "%SRCROOT%",
-                    },
-                    "region": {
-                        "startLine": f.get('start_line') or 1,
-                        "endLine": f.get('end_line') or f.get('start_line') or 1,
-                    },
+                    "artifactLocation": {"uri": f['file_path'], "uriBaseId": "%SRCROOT%"},
+                    "region": _region(f),
                 },
                 "logicalLocations": [{
-                    "name": f.get('function_name') or 'unknown',
-                    "kind": "function",
+                    "name": f.get('function_name') or 'unknown', "kind": "function",
                 }],
             }]
-
-        # Add fix suggestion if present
-        if f.get('suggested_fix'):
-            result["fixes"] = [{
-                "description": {"text": f['suggested_fix']},
+        if crash and crash.get('frames'):
+            frames = []
+            for frame in crash['frames'][:20]:
+                location: dict = {"message": {"text": frame.get('function') or '?'}}
+                if frame.get('file') and frame.get('line'):
+                    location["physicalLocation"] = {
+                        "artifactLocation": {"uri": frame['file']},
+                        "region": {"startLine": int(frame['line'])},
+                    }
+                frames.append({"location": location})
+            result["stacks"] = [{
+                "message": {"text": crash.get('summary') or crash.get('bug_type') or ''},
+                "frames": frames,
             }]
-
         results.append(result)
 
-    sarif = {
+    return {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "gemma4-vuln-scanner",
-                    "version": "0.1.0",
-                    "informationUri": "https://github.com/your/scanner",
-                    "rules": list(rules.values()),
-                },
-            },
-            "originalUriBaseIds": {
-                "%SRCROOT%": {"uri": f"file://{repo_root}/"},
-            },
-            "automationDetails": {
-                "id": f"{project_name}/{int(time.time())}",
-            },
+            "tool": {"driver": {
+                "name": TOOL_NAME, "version": __version__,
+                "rules": list(rules.values()),
+            }},
+            "originalUriBaseIds": {"%SRCROOT%": {"uri": f"file://{repo_root}/"}},
+            "automationDetails": {"id": f"{project_name}/{int(time.time())}"},
             "results": results,
         }],
     }
 
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, 'w') as out:
-        json.dump(sarif, out, indent=2)
-
-    return len(results)
-
 
 # ─── JSON output ─────────────────────────────────────────────
 
-def generate_json(
-    db: sqlite3.Connection,
-    output_path: str,
-    project_name: str,
-) -> int:
-    """Dump findings as JSON for downstream processing."""
-    findings = _fetch_reportable_findings(db)
-
-    # Convert sqlite3.Row to dicts (ensure JSON-serializable)
-    serializable = []
-    for f in findings:
-        d = {k: v for k, v in dict(f).items()}
-        serializable.append(d)
-
-    output = {
+def build_json(entries: list[dict], overview: dict, discarded: list[dict],
+               project_name: str, final: bool) -> dict:
+    by_tier = {tier: 0 for tier in TIERS}
+    by_severity = {severity: 0 for severity in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW')}
+    for f in entries:
+        by_tier[f.get('evidence_tier') or TIER_UNVERIFIED] += 1
+        by_severity[_severity(f)] += 1
+    return {
         'project_name': project_name,
         'generated_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
-        'finding_count': len(serializable),
-        'findings': serializable,
+        'tool': {'name': TOOL_NAME, 'version': __version__},
+        'report_kind': 'final' if final else 'interim',
+        'scan': overview,
+        'finding_count': len(entries),
+        'summary': {'by_evidence_tier': by_tier, 'by_severity': by_severity},
+        'evidence_tiers': [
+            {'tier': tier, 'meaning': TIER_LABELS[tier]} for tier in TIERS],
+        # Strongest evidence first: findings[0] is the best the scan has.
+        'findings': entries,
+        'discarded_crashes': [
+            {k: c.get(k) for k in (
+                'id', 'status', 'bug_type', 'summary', 'target_name',
+                'target_kind', 'repro_runs', 'repro_successes',
+                'triage_verdict', 'triage_reasoning', 'triaged_by',
+                'reproducer_path')}
+            for c in discarded
+        ],
     }
-
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, 'w') as out:
-        json.dump(output, out, indent=2, default=str)
-
-    return len(serializable)
 
 
 # ─── HTML output ─────────────────────────────────────────────
@@ -283,21 +603,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   }}
   .container {{ max-width: 1400px; margin: 0 auto; padding: 32px; }}
   h1 {{ font-size: 28px; margin: 0 0 8px; }}
-  .subtitle {{ color: var(--muted); margin-bottom: 32px; }}
-  .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 16px; margin-bottom: 32px; }}
+  h2 {{ font-size: 20px; margin: 36px 0 6px; }}
+  .tier-note {{ color: var(--muted); font-size: 13px; margin: 0 0 14px; }}
+  .subtitle {{ color: var(--muted); margin-bottom: 20px; }}
+  .banner {{ border-radius: 6px; padding: 14px 18px; margin-bottom: 24px;
+             border: 1px solid var(--border); background: var(--card); }}
+  .banner.crash {{ border: 2px solid var(--critical); }}
+  .banner.interim {{ border-color: var(--medium); }}
+  .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            gap: 16px; margin-bottom: 24px; }}
   .stat {{ background: var(--card); border: 1px solid var(--border);
            border-radius: 6px; padding: 16px; }}
   .stat-num {{ font-size: 32px; font-weight: bold; }}
   .stat-label {{ color: var(--muted); font-size: 14px; }}
   .filters {{ background: var(--card); border: 1px solid var(--border);
-              border-radius: 6px; padding: 16px; margin-bottom: 24px; }}
+              border-radius: 6px; padding: 16px; margin-bottom: 8px; }}
   .filter-btn {{ padding: 6px 12px; margin-right: 8px; border: 1px solid var(--border);
                  background: transparent; color: var(--fg); cursor: pointer;
                  border-radius: 4px; font-family: inherit; }}
   .filter-btn.active {{ background: var(--link); border-color: var(--link); color: #fff; }}
   .finding {{ background: var(--card); border: 1px solid var(--border);
               border-radius: 6px; padding: 20px; margin-bottom: 16px; }}
+  .finding.tier-crash_reproduced {{ border: 2px solid var(--critical); }}
+  .finding.tier-executed_check {{ border: 2px solid var(--high); }}
   .finding-header {{ display: flex; align-items: center; gap: 12px;
                      margin-bottom: 12px; flex-wrap: wrap; }}
   .severity {{ display: inline-block; padding: 4px 10px; border-radius: 12px;
@@ -308,60 +636,83 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .severity-low {{ background: var(--low); color: #000; }}
   .badge {{ display: inline-block; padding: 2px 8px; border-radius: 12px;
             font-size: 11px; background: var(--border); color: var(--muted); }}
+  .badge.proof {{ background: var(--critical); color: #fff; font-weight: bold; }}
   .cwe {{ color: var(--link); font-weight: bold; }}
   .file {{ color: var(--muted); font-size: 14px; }}
   .description {{ margin: 12px 0; }}
-  .exploit, .fix {{ background: rgba(255,255,255,0.03); padding: 12px;
+  .exploit, .fix, .repro {{ background: rgba(255,255,255,0.03); padding: 12px;
                     border-left: 3px solid var(--link); margin: 8px 0;
                     font-size: 14px; }}
   .fix {{ border-left-color: var(--low); }}
+  .repro {{ border-left-color: var(--critical); }}
+  pre {{ background: #010409; border: 1px solid var(--border); border-radius: 4px;
+         padding: 10px; overflow-x: auto; font-size: 13px; margin: 6px 0;
+         white-space: pre-wrap; word-break: break-all; }}
+  details {{ margin: 8px 0; }}
+  summary {{ cursor: pointer; color: var(--link); font-size: 14px; }}
   .reasoning {{ color: var(--muted); font-size: 13px; font-style: italic;
                 margin-top: 12px; }}
+  table {{ border-collapse: collapse; font-size: 13px; }}
+  td, th {{ border: 1px solid var(--border); padding: 4px 10px; text-align: left; }}
+  .footer {{ color: var(--muted); font-size: 13px; margin-top: 40px; }}
 </style>
 </head>
 <body>
 <div class="container">
   <h1>Vulnerability Scan Report</h1>
-  <div class="subtitle">{project_name} · Generated {generated_at}</div>
+  <div class="subtitle">{project_name} · Generated {generated_at} · {report_kind}</div>
+
+{banner_html}
 
   <div class="stats">
-    <div class="stat"><div class="stat-num" style="color: var(--critical)">{count_critical}</div>
-                      <div class="stat-label">Critical</div></div>
-    <div class="stat"><div class="stat-num" style="color: var(--high)">{count_high}</div>
-                      <div class="stat-label">High</div></div>
-    <div class="stat"><div class="stat-num" style="color: var(--medium)">{count_medium}</div>
-                      <div class="stat-label">Medium</div></div>
-    <div class="stat"><div class="stat-num" style="color: var(--low)">{count_low}</div>
-                      <div class="stat-label">Low</div></div>
-    <div class="stat"><div class="stat-num">{count_confirmed}</div>
-                      <div class="stat-label">Confirmed</div></div>
+    <div class="stat"><div class="stat-num" style="color: var(--critical)">{count_crash}</div>
+                      <div class="stat-label">Reproduced crashes</div></div>
+    <div class="stat"><div class="stat-num" style="color: var(--high)">{count_executed}</div>
+                      <div class="stat-label">Supported by an executed check</div></div>
+    <div class="stat"><div class="stat-num">{count_judge}</div>
+                      <div class="stat-label">Judge-confirmed (not executed)</div></div>
+    <div class="stat"><div class="stat-num" style="color: var(--muted)">{count_unverified}</div>
+                      <div class="stat-label">Unverified</div></div>
     <div class="stat"><div class="stat-num">{count_total}</div>
-                      <div class="stat-label">Total Findings</div></div>
+                      <div class="stat-label">Total entries ({count_critical} critical, {count_high} high)</div></div>
   </div>
 
   <div class="filters">
     <strong>Filter:</strong>
-    <button class="filter-btn active" onclick="filterFindings('all')">All</button>
-    <button class="filter-btn" onclick="filterFindings('CRITICAL')">Critical</button>
-    <button class="filter-btn" onclick="filterFindings('HIGH')">High</button>
-    <button class="filter-btn" onclick="filterFindings('CONFIRMED')">Confirmed only</button>
+    <button class="filter-btn active" onclick="filterFindings(event, 'all')">All</button>
+    <button class="filter-btn" onclick="filterFindings(event, 'executed')">Execution evidence only</button>
+    <button class="filter-btn" onclick="filterFindings(event, 'CRITICAL')">Critical</button>
+    <button class="filter-btn" onclick="filterFindings(event, 'HIGH')">High</button>
+    <button class="filter-btn" onclick="filterFindings(event, 'verified')">Hide unverified</button>
   </div>
 
   <div id="findings">
 {findings_html}
   </div>
+
+{appendix_html}
+
+  <div class="footer">
+    Entries are ordered by strength of evidence, then severity. A
+    <em>reproduced crash</em> was observed under a sanitizer on every re-run
+    with the input shown. Everything below that tier is a model's reading of
+    the code and needs a human before it is called a vulnerability.
+    Reproducers are crashing inputs for fixing bugs; exploitability was not
+    assessed by execution.
+  </div>
 </div>
 
 <script>
-function filterFindings(filter) {{
+function filterFindings(event, filter) {{
   document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
   event.target.classList.add('active');
   document.querySelectorAll('.finding').forEach(el => {{
     const sev = el.dataset.severity;
-    const verdict = el.dataset.verdict;
+    const tier = el.dataset.tier;
     let show = false;
     if (filter === 'all') show = true;
-    else if (filter === 'CONFIRMED') show = (verdict === 'CONFIRMED');
+    else if (filter === 'executed') show = (tier === 'crash_reproduced' || tier === 'executed_check');
+    else if (filter === 'verified') show = (tier !== 'unverified');
     else show = (sev === filter);
     el.style.display = show ? '' : 'none';
   }});
@@ -371,73 +722,21 @@ function filterFindings(filter) {{
 </html>
 """
 
-
-def _render_finding_html(f: dict) -> str:
-    """Render a single finding as HTML."""
-    severity = (f.get('adjusted_severity') or f.get('severity') or 'MEDIUM').upper()
-    verdict = f.get('verification_status') or 'UNCERTAIN'
-    cwe = f.get('cwe') or 'UNKNOWN'
-
-    badges = []
-    if f.get('confirmed_by_sast'):
-        badges.append('<span class="badge">SAST-confirmed</span>')
-    if f.get('confirmed_by_multiple_lenses'):
-        badges.append('<span class="badge">multi-lens</span>')
-    if f.get('lens'):
-        badges.append(f'<span class="badge">{f["lens"]}</span>')
-    badges.append(f'<span class="badge">verdict: {verdict}</span>')
-    badges.append(
-        f'<span class="badge">conf: '
-        f'{f.get("adjusted_confidence") or f.get("confidence") or 0}%</span>'
-    )
-
-    file_loc = ''
-    if f.get('file_path'):
-        file_loc = (
-            f'<div class="file">'
-            f'{f["file_path"]}:{f.get("start_line", "?")}-{f.get("end_line", "?")} '
-            f'· <code>{f.get("function_name", "?")}()</code>'
-            f'</div>'
-        )
-
-    exploit_html = ''
-    if f.get('exploitation_scenario'):
-        exploit_html = (
-            f'<div class="exploit"><strong>Exploit:</strong> '
-            f'{_html_escape(f["exploitation_scenario"])}</div>'
-        )
-
-    fix_html = ''
-    if f.get('suggested_fix'):
-        fix_html = (
-            f'<div class="fix"><strong>Suggested fix:</strong> '
-            f'{_html_escape(f["suggested_fix"])}</div>'
-        )
-
-    reasoning_html = ''
-    if f.get('verification_reasoning'):
-        reasoning_html = (
-            f'<div class="reasoning">Judge reasoning: '
-            f'{_html_escape(f["verification_reasoning"])}</div>'
-        )
-
-    return f"""
-    <div class="finding" data-severity="{severity}" data-verdict="{verdict}">
-      <div class="finding-header">
-        <span class="severity severity-{severity.lower()}">{severity}</span>
-        <span class="cwe">{cwe}</span>
-        {' '.join(badges)}
-      </div>
-      {file_loc}
-      <div class="description">{_html_escape(f.get('description', ''))}</div>
-      {exploit_html}
-      {fix_html}
-      {reasoning_html}
-    </div>
-    """
+_TIER_NOTES = {
+    TIER_CRASH: "A sanitizer reported a fault in the project's code, and the "
+                "input below reproduces it on every re-run. Start here.",
+    TIER_EXECUTED: "A deterministic sanitizer crash in the project's code, through "
+                   "a model-written harness whose validity could not be "
+                   "established. Check that the harness calls the code the way "
+                   "real callers can.",
+    TIER_JUDGE: "The finder reported it and the judge, trying to refute it with "
+                "wider context, could not. Nothing was executed.",
+    TIER_UNVERIFIED: "Model output that is unconfirmed: judged uncertain, or not "
+                     "judged yet.",
+}
 
 
-def _html_escape(s: str) -> str:
+def _html_escape(s) -> str:
     if not s:
         return ''
     return (str(s)
@@ -447,88 +746,314 @@ def _html_escape(s: str) -> str:
             .replace('"', '&quot;'))
 
 
-def generate_html(
-    db: sqlite3.Connection,
-    output_path: str,
-    project_name: str,
-) -> int:
-    """Generate human-friendly HTML report."""
-    findings = _fetch_reportable_findings(db)
+def _render_crash_html(f: dict) -> str:
+    crash = f['crash']
+    e = _html_escape
+    parts = ['<div class="repro"><strong>Reproduce:</strong>',
+             f'<pre>{e(crash.get("repro_command"))}</pre>']
+    artifacts = crash.get('artifacts') or {}
+    if artifacts.get('REPRODUCE.txt'):
+        parts.append(
+            f'Reproducer, sanitizer log, harness and build script: '
+            f'<code>{e(os.path.dirname(artifacts["REPRODUCE.txt"]))}</code><br>')
+    harness = ("the project's own fuzz harness" if crash.get('target_kind') == 'existing'
+               else 'a model-written harness')
+    parts.append(
+        f'Reproduced {e(crash.get("repro_successes"))}/{e(crash.get("repro_runs"))} runs '
+        f'· input {e(crash.get("input_size"))} bytes · fuzz target '
+        f'<code>{e(crash.get("target_name"))}</code> ({harness}) '
+        f'· harness triage: {e(crash.get("triage_verdict") or "n/a")} '
+        f'({e(crash.get("triaged_by") or "n/a")})')
+    if crash.get('duplicate_count'):
+        parts.append(f' · reached {e(crash["duplicate_count"])} more time(s)')
+    for other in f.get('other_crashes') or []:
+        parts.append(
+            f'<br>Also reproduced through fuzz target '
+            f'<code>{e(other.get("target_name"))}</code>:'
+            f'<pre>{e(other.get("repro_command"))}</pre>')
+    parts.append('</div>')
 
-    # Sort by severity then confidence
-    sev_order = {'CRITICAL': 0, 'HIGH': 1, 'MEDIUM': 2, 'LOW': 3}
-    findings.sort(key=lambda f: (
-        sev_order.get(
-            f.get('adjusted_severity') or f.get('severity') or 'MEDIUM', 4
-        ),
-        -(f.get('adjusted_confidence') or f.get('confidence') or 0),
-    ))
+    frames = crash.get('frames') or []
+    if frames:
+        stack = "\n".join(
+            f"#{i} {fr.get('function') or '?'}  "
+            f"{fr.get('file') or '?'}:{fr.get('line') or '?'}"
+            f"{'' if fr.get('origin') in ('target', '', None) else '  [' + fr['origin'] + ']'}"
+            for i, fr in enumerate(frames[:12]))
+        parts.append(f'<strong>{e(crash.get("summary"))}</strong><pre>{e(stack)}</pre>')
+    if crash.get('input_hexdump'):
+        parts.append(
+            f'<details><summary>Crashing input (hexdump)</summary>'
+            f'<pre>{e(crash["input_hexdump"])}</pre></details>')
+    if crash.get('sanitizer_report'):
+        parts.append(
+            f'<details><summary>Full sanitizer report</summary>'
+            f'<pre>{e(crash["sanitizer_report"][:20000])}</pre></details>')
+    return "\n".join(parts)
 
-    # Counts for the dashboard
-    counts = defaultdict(int)
-    for f in findings:
-        sev = (f.get('adjusted_severity') or f.get('severity') or 'MEDIUM').upper()
-        counts[sev] += 1
-        if f.get('verification_status') == 'CONFIRMED':
-            counts['CONFIRMED'] += 1
 
-    findings_html = '\n'.join(_render_finding_html(f) for f in findings)
+def _render_finding_html(f: dict) -> str:
+    """Render a single report entry as HTML."""
+    e = _html_escape
+    severity = _severity(f)
+    tier = f.get('evidence_tier') or TIER_UNVERIFIED
+    verdict = f.get('verification_status') or 'not judged yet'
+    cwe = f.get('cwe') or 'UNKNOWN'
 
-    html = HTML_TEMPLATE.format(
-        project_name=_html_escape(project_name),
+    badges = []
+    if tier == TIER_CRASH:
+        badges.append('<span class="badge proof">REPRODUCED CRASH</span>')
+    elif tier == TIER_EXECUTED:
+        badges.append('<span class="badge proof">EXECUTED CHECK</span>')
+    if f.get('confirmed_by_sast'):
+        badges.append('<span class="badge">SAST-confirmed</span>')
+    if f.get('confirmed_by_multiple_lenses'):
+        badges.append('<span class="badge">multi-lens</span>')
+    if f.get('origin') == 'variant':
+        badges.append('<span class="badge">variant of a confirmed bug</span>')
+    if f.get('lens'):
+        badges.append(f'<span class="badge">{e(f["lens"])}</span>')
+    if f.get('origin') != 'fuzz':
+        badges.append(f'<span class="badge">judge: {e(verdict)}</span>')
+        if f.get('quote_verified') == 0:
+            badges.append('<span class="badge">quoted code not found in source</span>')
+    badges.append(f'<span class="badge">conf: {_confidence(f)}%</span>')
+    if len(f.get('members') or []) > 1:
+        badges.append(
+            f'<span class="badge">{len(f["members"])} findings merged</span>')
+
+    file_loc = ''
+    if f.get('file_path'):
+        file_loc = (
+            f'<div class="file">'
+            f'{e(f["file_path"])}:{e(f.get("start_line") or "?")}-{e(f.get("end_line") or "?")} '
+            f'· <code>{e(f.get("function_name") or "?")}()</code>'
+            f'</div>'
+        )
+
+    body = [f'<div class="description">{e(f.get("description", ""))}</div>']
+    if f.get('crash'):
+        body.append(_render_crash_html(f))
+    if f.get('vulnerable_code') and f.get('quote_verified') != 0:
+        body.append(f'<pre>{e(f["vulnerable_code"])}</pre>')
+    analysis = f.get('llm_analysis')
+    if analysis:
+        body.append(
+            f'<div class="exploit"><strong>Predicted by LLM finding '
+            f'#{e(analysis["finding_id"])} before the crash:</strong> '
+            f'{e(analysis["description"])}<br>'
+            f'{e(analysis["exploitation_scenario"])}</div>')
+    elif f.get('exploitation_scenario'):
+        label = 'Trigger' if f.get('origin') == 'fuzz' else 'Attack path (model\'s claim)'
+        body.append(
+            f'<div class="exploit"><strong>{label}:</strong> '
+            f'{e(f["exploitation_scenario"])}</div>')
+    if f.get('suggested_fix'):
+        body.append(
+            f'<div class="fix"><strong>Suggested fix:</strong> '
+            f'{e(f["suggested_fix"])}</div>')
+    if f.get('verification_reasoning'):
+        label = 'How it was confirmed' if f.get('origin') == 'fuzz' else 'Judge reasoning'
+        body.append(
+            f'<div class="reasoning">{label}: {e(f["verification_reasoning"])}</div>')
+
+    return f"""
+    <div class="finding tier-{tier}" data-severity="{severity}" data-tier="{tier}">
+      <div class="finding-header">
+        <span class="severity severity-{severity.lower()}">{severity}</span>
+        <span class="cwe">{e(cwe)}</span>
+        {' '.join(badges)}
+      </div>
+      {file_loc}
+      {''.join(body)}
+    </div>
+    """
+
+
+def build_html(entries: list[dict], overview: dict, discarded: list[dict],
+               project_name: str, final: bool) -> str:
+    e = _html_escape
+    counts: dict[str, int] = defaultdict(int)
+    for f in entries:
+        counts[_severity(f)] += 1
+        counts[f.get('evidence_tier') or TIER_UNVERIFIED] += 1
+
+    sections = []
+    for tier in TIERS:
+        in_tier = [f for f in entries if (f.get('evidence_tier') or TIER_UNVERIFIED) == tier]
+        if not in_tier:
+            continue
+        sections.append(
+            f'<h2>{e(TIER_LABELS[tier])} ({len(in_tier)})</h2>'
+            f'<p class="tier-note">{e(_TIER_NOTES[tier])}</p>')
+        sections.extend(_render_finding_html(f) for f in in_tier)
+    if not entries:
+        sections.append('<p>No findings to report.</p>')
+
+    banners = []
+    if counts[TIER_CRASH]:
+        first = next(f for f in entries if f.get('evidence_tier') == TIER_CRASH)
+        banners.append(
+            f'<div class="banner crash"><strong>{counts[TIER_CRASH]} reproduced '
+            f'crash{"es" if counts[TIER_CRASH] != 1 else ""}.</strong> '
+            f'First: {e((first.get("crash") or {}).get("summary") or first.get("description"))}'
+            f'<pre>{e((first.get("crash") or {}).get("repro_command"))}</pre></div>')
+    analyzed, total = overview['functions_analyzed'], overview['functions_total']
+    status_bits = [
+        f"LLM analysis: {analyzed} of {total} functions analysed"
+        + (f", {overview['functions_pending']} still queued"
+           if overview['functions_pending'] else "")
+        + (f", {overview['functions_failed']} failed" if overview['functions_failed'] else ""),
+        f"{overview['findings_raw']} raw findings, {overview['findings_refuted']} "
+        f"refuted by the judge, {overview['findings_unjudged']} not judged yet",
+    ]
+    if overview['fuzz_targets']:
+        targets = ", ".join(f"{n} {status}" for status, n in sorted(
+            overview['fuzz_targets'].items()))
+        status_bits.append(
+            f"Fuzzing: targets {targets}; {overview['fuzz_executions']:,} executions "
+            f"in {overview['fuzz_cpu_seconds'] / 3600:.2f} CPU-hours; "
+            f"{overview['crashes_reproduced']} crash(es) reproduced, "
+            f"{overview['crashes_discarded']} discarded")
+    else:
+        status_bits.append("Fuzzing: did not run (LLM-only scan)")
+    kind = '' if final else ' interim'
+    banners.append(
+        f'<div class="banner{kind}">'
+        + ('' if final else '<strong>Interim report - the scan is still running '
+           'or was interrupted.</strong><br>')
+        + '<br>'.join(e(bit) for bit in status_bits) + '</div>')
+
+    appendix = ''
+    if discarded:
+        rows = "".join(
+            f'<tr><td>{e(c["status"])}</td><td>{e(c.get("target_name"))}</td>'
+            f'<td>{e(c.get("summary") or c.get("bug_type"))}</td>'
+            f'<td>{e(c.get("repro_successes"))}/{e(c.get("repro_runs"))}</td>'
+            f'<td>{e((c.get("triage_reasoning") or "")[:300])}</td></tr>'
+            for c in discarded)
+        appendix = (
+            f'<details><summary>Crashes seen but not reported ({len(discarded)}): '
+            f'harness faults, flaky inputs, timeouts/OOMs</summary>'
+            f'<table><tr><th>Why</th><th>Fuzz target</th><th>Sanitizer summary</th>'
+            f'<th>Reproduced</th><th>Triage</th></tr>{rows}</table></details>')
+
+    return HTML_TEMPLATE.format(
+        project_name=e(project_name),
         generated_at=time.strftime('%Y-%m-%d %H:%M:%S'),
+        report_kind='final report' if final else 'INTERIM report',
+        banner_html="\n".join(banners),
+        count_crash=counts[TIER_CRASH],
+        count_executed=counts[TIER_EXECUTED],
+        count_judge=counts[TIER_JUDGE],
+        count_unverified=counts[TIER_UNVERIFIED],
         count_critical=counts['CRITICAL'],
         count_high=counts['HIGH'],
-        count_medium=counts['MEDIUM'],
-        count_low=counts['LOW'],
-        count_confirmed=counts['CONFIRMED'],
-        count_total=len(findings),
-        findings_html=findings_html,
+        count_total=len(entries),
+        findings_html="\n".join(sections),
+        appendix_html=appendix,
     )
 
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, 'w') as out:
-        out.write(html)
 
-    return len(findings)
+# ─── Writing files ───────────────────────────────────────────
+
+def _write_atomic(path: str, text: str) -> None:
+    """Write via a temp file so a reader never sees half a report."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, 'w') as out:
+        out.write(text)
+    os.replace(tmp, path)
 
 
-def run_pass_8(db: sqlite3.Connection, config: Config) -> dict:
+def generate_sarif(db: sqlite3.Connection, output_path: str,
+                   project_name: str, repo_root: str) -> int:
+    """Generate SARIF 2.1.0 output. Returns count of results written."""
+    entries = fetch_report(db)
+    _write_atomic(output_path, json.dumps(
+        build_sarif(entries, project_name, repo_root), indent=2))
+    return len(entries)
+
+
+def generate_json(db: sqlite3.Connection, output_path: str,
+                  project_name: str) -> int:
+    """Dump the report as JSON for downstream processing."""
+    entries = fetch_report(db)
+    _write_atomic(output_path, json.dumps(
+        build_json(entries, scan_overview(db), _discarded_crashes(db),
+                   project_name, final=True), indent=2, default=str))
+    return len(entries)
+
+
+def generate_html(db: sqlite3.Connection, output_path: str,
+                  project_name: str) -> int:
+    """Generate the human-readable HTML report."""
+    entries = fetch_report(db)
+    _write_atomic(output_path, build_html(
+        entries, scan_overview(db), _discarded_crashes(db),
+        project_name, final=True))
+    return len(entries)
+
+
+def write_reports(db: sqlite3.Connection, config: Config, final: bool) -> dict:
+    """
+    Write every configured format. Interim reports (final=False) go to
+    <project>_latest.*; a final report is written under a timestamped
+    name as well.
+
+    Returns {'entries': n, 'by_tier': {...}, 'paths': {format: path}}.
+    """
+    reports_dir = config.output.reports_dir
+    project = config.target.project_name
+    Path(reports_dir).mkdir(parents=True, exist_ok=True)
+
+    entries = fetch_report(db)
+    export_crash_artifacts(
+        entries, os.path.join(reports_dir, f"{project}_artifacts"),
+        config.target.repo_root)
+    overview = scan_overview(db)
+    discarded = _discarded_crashes(db)
+
+    documents = {}
+    if config.output.formats.get('sarif'):
+        documents['sarif'] = json.dumps(
+            build_sarif(entries, project, config.target.repo_root), indent=2)
+    if config.output.formats.get('html'):
+        documents['html'] = build_html(entries, overview, discarded, project, final)
+    if config.output.formats.get('json'):
+        documents['json'] = json.dumps(
+            build_json(entries, overview, discarded, project, final),
+            indent=2, default=str)
+
+    bases = [os.path.join(reports_dir, f"{project}_latest")]
+    if final:
+        bases.insert(0, os.path.join(
+            reports_dir, f"{project}_{time.strftime('%Y%m%d_%H%M%S')}"))
+    paths = {}
+    for fmt, text in documents.items():
+        for base in bases:
+            _write_atomic(f"{base}.{fmt}", text)
+        paths[fmt] = f"{bases[0]}.{fmt}"
+
+    by_tier = {tier: 0 for tier in TIERS}
+    for f in entries:
+        by_tier[f.get('evidence_tier') or TIER_UNVERIFIED] += 1
+    return {'entries': len(entries), 'by_tier': by_tier, 'paths': paths}
+
+
+def run_pass_8(db: sqlite3.Connection, config: Config, final: bool = True) -> dict:
     """
     Pass 8: Generate all configured output formats.
-    Returns stats dict with counts per format.
+    Returns stats: one count per format (as in v1) plus 'by_tier' and 'paths'.
     """
     if not config.passes.reporting:
         logger.info("Pass 8: skipped (disabled in config)")
         return {}
 
-    Path(config.output.reports_dir).mkdir(parents=True, exist_ok=True)
-    timestamp = time.strftime('%Y%m%d_%H%M%S')
-    base = os.path.join(
-        config.output.reports_dir,
-        f"{config.target.project_name}_{timestamp}"
-    )
-
-    stats = {}
-
-    if config.output.formats.get('sarif'):
-        stats['sarif'] = generate_sarif(
-            db, base + '.sarif',
-            config.target.project_name,
-            config.target.repo_root,
-        )
-        logger.info(f"SARIF: {base}.sarif ({stats['sarif']} findings)")
-
-    if config.output.formats.get('html'):
-        stats['html'] = generate_html(
-            db, base + '.html', config.target.project_name
-        )
-        logger.info(f"HTML: {base}.html ({stats['html']} findings)")
-
-    if config.output.formats.get('json'):
-        stats['json'] = generate_json(
-            db, base + '.json', config.target.project_name
-        )
-        logger.info(f"JSON: {base}.json ({stats['json']} findings)")
-
+    result = write_reports(db, config, final=final)
+    stats: dict = {fmt: result['entries'] for fmt in result['paths']}
+    stats['by_tier'] = result['by_tier']
+    stats['paths'] = result['paths']
+    for fmt, path in result['paths'].items():
+        logger.info("%s report: %s (%d entries)", fmt.upper(), path, result['entries'])
     return stats

@@ -1,10 +1,12 @@
 """
-Gemma4 Vulnerability Scanner.
+Vulnerability scanner: LLM code analysis and coverage-guided fuzzing
+working together to find memory-safety and logic bugs in source code.
 
-An LLM-powered static analysis tool for finding bugs, exploits, and crashes
-in security-critical codebases.
+The package name is historical (the first version targeted Gemma 4 on
+Ollama). Any Ollama model or any OpenAI-compatible endpoint (Strata,
+llama.cpp, vLLM, ...) can drive it.
 
-See README.md for design rationale and usage.
+See README.md for usage and ARCHITECTURE.md for the design.
 """
 
-__version__ = "0.1.0-draft"
+__version__ = "0.2.0"
