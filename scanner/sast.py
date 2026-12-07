@@ -32,6 +32,7 @@ import os
 import re
 import sqlite3
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from scanner.config import SastConfig
@@ -231,7 +232,7 @@ def run_cflow(
 
     # Get all non-test, non-generated C files
     c_files = [
-        os.path.join(repo_root, row[0])
+        row[0]
         for row in cursor.execute(
             "SELECT path FROM files WHERE language = 'c' "
             "AND is_generated = 0 AND is_test = 0"
@@ -241,38 +242,66 @@ def run_cflow(
     if not c_files:
         return 0
 
-    edges = 0
-
-    # Process in batches to avoid command-line length limits
-    BATCH = 200
-    for i in range(0, len(c_files), BATCH):
-        batch = c_files[i:i + BATCH]
-        # GNU output format (cflow's default), which is what
-        # _parse_cflow_output reads; --format=posix prints
-        # "1 main: int (void), <a.c 3>", which it does not.
-        cmd = [binary, '--all'] + batch
-
+    # One cflow run per file. Given many files at once, cflow keeps one
+    # global symbol table: every program's main() (and every static
+    # helper that shares a name with another file's) becomes ONE node
+    # whose callees are the union of all of them, annotated with one of
+    # the definitions. On openssh-portable that invented chains such as
+    # "main (ssh-sk-helper.c) -> ssh_session2 -> client_loop" at full
+    # confidence. Run alone, a file's own definitions are exact; calls
+    # into other files are resolved by name (unique names only), and
+    # tree-sitter's resolution covers the rest. cflow is fast (well under
+    # a second for all of openssh-portable).
+    def run_one(rel_path: str) -> Optional[str]:
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=300
+                [binary, '--all', os.path.join(repo_root, rel_path)],
+                capture_output=True, text=True, timeout=120,
             )
         except subprocess.TimeoutExpired:
-            continue
-        except OSError as e:
-            logger.warning(f"cflow could not be run: {e}")
-            break
+            return None
+        if result.returncode != 0:
+            logger.debug("cflow failed on %s: %s", rel_path,
+                         result.stderr.strip()[:300])
+            return None
+        return result.stdout
 
-        if result.returncode == 0:
-            edges += _parse_cflow_output(result.stdout, db)
-        else:
-            logger.warning("cflow failed on %d files: %s", len(batch),
-                           result.stderr.strip()[:300])
+    edges = 0
+    index = _cflow_index(db)
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            for rel_path, output in zip(c_files, pool.map(run_one, c_files)):
+                if output:
+                    edges += _parse_cflow_output(output, db, rel_path=rel_path,
+                                                 index=index)
+    except OSError as e:
+        logger.warning(f"cflow could not be run: {e}")
 
     db.commit()
     return edges
 
 
-def _parse_cflow_output(output: str, db: sqlite3.Connection) -> int:
+def _cflow_index(db: sqlite3.Connection) -> dict:
+    """(name, file basename | full path | '') -> [(id, start, end)]."""
+    name_index: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
+    for fid, name, path, start, end in db.execute(
+        """
+        SELECT f.id, f.name, fi.path, f.start_line, f.end_line
+        FROM functions f JOIN files fi ON f.file_id = fi.id
+        WHERE fi.language IN ('c', 'cpp')
+        """
+    ).fetchall():
+        entry = (fid, start or 0, end or 0)
+        name_index.setdefault((name, os.path.basename(path)), []).append(entry)
+        name_index.setdefault((name, 'path:' + path), []).append(entry)
+        # By name alone, for a call into a function defined elsewhere
+        name_index.setdefault((name, ''), []).append(entry)
+    return name_index
+
+
+def _parse_cflow_output(output: str, db: sqlite3.Connection,
+                        rel_path: Optional[str] = None,
+                        index: Optional[dict] = None) -> int:
     """
     Parse cflow POSIX output format and insert resolved edges.
 
@@ -297,26 +326,17 @@ def _parse_cflow_output(output: str, db: sqlite3.Connection) -> int:
     """
     cursor = db.cursor()
 
-    # Build a (name, file_basename) -> function_id index for resolution.
-    # cflow gives us file:line annotations so we can be precise.
-    name_index: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
-    for fid, name, path, start, end in cursor.execute(
-        """
-        SELECT f.id, f.name, fi.path, f.start_line, f.end_line
-        FROM functions f JOIN files fi ON f.file_id = fi.id
-        WHERE fi.language IN ('c', 'cpp')
-        """
-    ).fetchall():
-        basename = os.path.basename(path)
-        entry = (fid, start or 0, end or 0)
-        name_index.setdefault((name, basename), []).append(entry)
-        # Also index by (name, '') for fallback when cflow can't
-        # determine the file (a function defined in another batch)
-        name_index.setdefault((name, ''), []).append(entry)
+    # rel_path: the repository file cflow was run on, when it was run on
+    # one file; its own definitions are then matched by full path, so a
+    # same-named file elsewhere in the tree cannot capture them.
+    name_index = index if index is not None else _cflow_index(db)
 
     def resolve(name: str, basename: str, line: int) -> Optional[int]:
         if basename:
-            candidates = name_index.get((name, basename), [])
+            candidates = []
+            if rel_path and basename == os.path.basename(rel_path):
+                candidates = name_index.get((name, 'path:' + rel_path), [])
+            candidates = candidates or name_index.get((name, basename), [])
             for fid, start, end in candidates:
                 if start <= line <= end:
                     return fid
@@ -346,7 +366,7 @@ def _parse_cflow_output(output: str, db: sqlite3.Connection) -> int:
     # Stack of (function_id, indent_width) representing the active
     # call chain. Top of stack is the immediate caller for new entries
     # at deeper indent.
-    stack: list[tuple[int, int]] = []
+    stack: list[tuple[Optional[int], int]] = []
     edges: set[tuple[int, int]] = set()  # dedupe (caller, callee) pairs
 
     for raw_line in output.splitlines():
@@ -367,17 +387,17 @@ def _parse_cflow_output(output: str, db: sqlite3.Connection) -> int:
         # first (most precise), fall back to name-only.
         callee_id = resolve(name, cflow_basename, int(m.group('line') or 0))
 
-        # If we have a caller on the stack and a resolved callee,
-        # record the edge.
-        if stack and callee_id is not None:
+        # If we have a resolved caller on the stack and a resolved
+        # callee, record the edge.
+        if stack and callee_id is not None and stack[-1][0] is not None:
             caller_id = stack[-1][0]
             if caller_id != callee_id:  # No self-edges
                 edges.add((caller_id, callee_id))
 
-        # Push this entry onto the stack (whether resolved or not -
-        # we use the name as the key for unresolved entries' children)
-        if callee_id is not None:
-            stack.append((callee_id, indent))
+        # Push this entry whether resolved or not: the calls listed under
+        # a definition that could not be resolved are that function's,
+        # and must not be attributed to the function above it.
+        stack.append((callee_id, indent))
 
     if not edges:
         return 0

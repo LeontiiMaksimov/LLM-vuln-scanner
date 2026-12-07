@@ -1123,6 +1123,46 @@ class TestCflow(unittest.TestCase):
             "SELECT caller_id, callee_id FROM call_edges WHERE source = 'cflow'")}
         self.assertEqual(edges, {(3, 1), (3, 2)})
 
+    @unittest.skipUnless(shutil.which("cflow"), "cflow not installed")
+    def test_same_named_functions_in_different_files_are_not_merged(self):
+        # Run over many files at once, cflow merged every program's
+        # main() into one node with all their callees (openssh-portable:
+        # "main (ssh-sk-helper.c) -> ssh_session2 -> client_loop").
+        import tempfile
+        from scanner.config import SastConfig
+        from scanner.sast import run_cflow
+        repo = tempfile.mkdtemp()
+        for fid, (name, helper) in enumerate((("a.c", "helper_a"),
+                                              ("b.c", "helper_b")), start=1):
+            with open(os.path.join(repo, name), "w") as f:
+                f.write(f"static int {helper}(int x) {{ return x; }}\n"
+                        f"int main(int c, char **v) {{ return {helper}(c); }}\n")
+            self.db.execute("INSERT INTO files (id, path, language, content_hash) "
+                            "VALUES (?, ?, 'c', 'h')", (fid, name))
+        self.fn(1, 1, "helper_a", 1, 1)
+        self.fn(2, 1, "main", 2, 2)
+        self.fn(3, 2, "helper_b", 1, 1)
+        self.fn(4, 2, "main", 2, 2)
+        run_cflow(repo, self.db, SastConfig())
+        edges = {tuple(r) for r in self.db.execute(
+            "SELECT caller_id, callee_id FROM call_edges WHERE source = 'cflow'")}
+        self.assertEqual(edges, {(2, 1), (4, 3)})
+
+    def test_calls_of_an_unresolved_definition_are_not_given_to_its_caller(self):
+        from scanner.sast import _parse_cflow_output
+        self.db.execute("INSERT INTO files (id, path, language, content_hash) "
+                        "VALUES (1, 'a.c', 'c', 'h')")
+        self.fn(1, 1, "main", 1, 9)
+        self.fn(2, 1, "dangerous", 20, 30)
+        # wrapper() is defined (it has callees) but not in the database
+        # (a header, a skipped file): dangerous() is ITS callee.
+        sample = ("main() <int main (void) at /r/a.c:1>:\n"
+                  "    wrapper() <int wrapper (void) at /r/inc.h:3>:\n"
+                  "        dangerous() <int dangerous (void) at /r/a.c:20>\n")
+        _parse_cflow_output(sample, self.db, rel_path="a.c")
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) FROM call_edges").fetchone()[0], 0)
+
     def test_ambiguous_names_are_not_guessed_and_recursion_markers_parse(self):
         from scanner.sast import _parse_cflow_output
         for fid, path in ((1, "a.c"), (2, "b.c"), (3, "c.c")):
@@ -1221,6 +1261,37 @@ class TestPrioritisation(unittest.TestCase):
         G = load_fixture_db(db, repo)
         self.assertTrue(G.has_edge(function_id(db, "Session::Receive"),
                                    function_id(db, "Session::HandleData")))
+
+    def test_wire_parsers_outrank_command_line_mains(self):
+        # On openssh-portable the pre-authentication KEXINIT parser (reads
+        # fields with sshbuf_get_*, never calls recv) ranked 1757th of
+        # 4215, below dozens of command-line main()s that touch argv, and
+        # a comment saying "read" made a function an input handler.
+        repo = tempfile.mkdtemp(prefix="vulnscan-rank-")
+        self.addCleanup(shutil.rmtree, repo, True)
+        with open(os.path.join(repo, "proto.c"), "w") as f:
+            f.write(
+                "int kex_input(struct sshbuf *b) {\n"
+                "  u_int32_t n; char *s;\n"
+                "  if (sshbuf_get_u32(b, &n) != 0) return -1;\n"
+                "  if (sshbuf_get_cstring(b, &s, NULL) != 0) return -1;\n"
+                "  return (int)n;\n}\n"
+                "int tool_main(int argc, char **argv) {\n"
+                "  if (argc < 2) return 1;\n"
+                "  return argv[1][0];\n}\n"
+                "int quiet(int x) {\n"
+                "  /* read the packet; recv() is done by the caller */\n"
+                "  log_msg(\"read error\");\n"
+                "  return x + 1;\n}\n")
+        db = make_db()
+        load_fixture_db(db, repo)
+
+        def score(name):
+            return db.execute("SELECT risk_score FROM functions WHERE name = ?",
+                              (name,)).fetchone()[0]
+        self.assertGreater(score("kex_input"), score("tool_main"))
+        self.assertGreater(score("tool_main"), 0, "argv still counts, for less")
+        self.assertEqual(score("quiet"), 0, "comments and strings are not code")
 
     def test_lens_gating(self):
         from scanner.callgraph import select_lenses
