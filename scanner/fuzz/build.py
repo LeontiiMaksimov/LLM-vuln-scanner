@@ -252,8 +252,15 @@ class Builder:
                     textual.add(os.path.relpath(candidate, self.source_root))
                     break
 
-        wanted = list(dict.fromkeys(
-            [*sources, *self.cfg.extra_sources]))
+        # Sources are repository-relative. One that resolves outside the
+        # source tree (an absolute path or ../ from a model's
+        # extra_sources) is not compiled into the target: it is not code
+        # under test, and frames in it would be misattributed.
+        root = os.path.realpath(self.source_root).rstrip(os.sep) + os.sep
+        outside = [s for s in dict.fromkeys([*sources, *self.cfg.extra_sources])
+                   if not os.path.realpath(os.path.join(self.source_root, s)).startswith(root)]
+        wanted = [s for s in dict.fromkeys([*sources, *self.cfg.extra_sources])
+                  if s not in outside]
         compile_list = [
             s for s in wanted
             if s not in textual and os.path.isfile(os.path.join(self.source_root, s))
@@ -290,6 +297,11 @@ class Builder:
             result.output = (
                 "note: these listed source files do not exist in the "
                 f"project: {', '.join(missing)}\n" + result.output
+            )
+        if outside:
+            result.output = (
+                "note: these listed source files are outside the project "
+                f"and were not compiled: {', '.join(outside)}\n" + result.output
             )
         return result
 

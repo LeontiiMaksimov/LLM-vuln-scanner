@@ -1281,6 +1281,30 @@ class TestHarnessHelpers(unittest.TestCase):
         write_dictionary(path, [b"RIFF", b"\x00\xff", b"RIFF"])
         self.assertEqual(read_dictionary_files([path]), [b"RIFF", b"\x00\xff"])
 
+    def test_model_listed_sources_outside_the_project_are_not_compiled(self):
+        from scanner.config import FuzzingConfig, FuzzSandboxConfig
+        from scanner.fuzz.build import BuildResult, Builder
+        from scanner.fuzz.sandbox import Sandbox
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        harness = os.path.join(work, "harness.c")
+        with open(harness, "w") as f:
+            f.write("int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n)"
+                    "{ return 0; }\n")
+        builder = Builder(FuzzingConfig(), Sandbox(FuzzSandboxConfig()), str(FIXTURE), make_db())
+        compiled = []
+
+        async def fake_run_build(work_dir, harness_path, language, sources, include_dirs):
+            compiled.extend(sources)
+            return BuildResult(True)
+        builder._run_build = fake_run_build
+        outside = os.path.join(work, "outside.c")
+        open(outside, "w").close()
+        asyncio.run(builder.build(
+            work, harness, "c",
+            ["src/vp_parse.c", outside, "../vulnparse/src/vp_util.c", "../../../etc/hostname"]))
+        self.assertEqual(compiled, ["src/vp_parse.c", "../vulnparse/src/vp_util.c"])
+
     def test_existing_harness_and_its_corpus_are_discovered(self):
         from scanner.fuzz.harness import discover_existing_harnesses, find_repo_samples
         found = discover_existing_harnesses(str(FIXTURE))
@@ -1627,6 +1651,22 @@ class TestCrashDeduplication(unittest.TestCase):
         tier, cwe = self.db.execute(
             "SELECT evidence_tier, cwe FROM llm_findings WHERE origin = 'fuzz'").fetchone()
         self.assertEqual((tier, cwe), ("executed_check", "CWE-401"))
+
+    def test_own_harnesses_in_a_scratch_dir_inside_the_repo_are_not_trusted(self):
+        repo = os.path.join(self.dir, "repo")
+        shutil.copytree(FIXTURE, repo)
+        own = os.path.join(repo, "scan-out", "fuzz", "targets", "gen_x_1")
+        os.makedirs(own)
+        with open(os.path.join(own, "harness.c"), "w") as f:
+            f.write("int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n)"
+                    "{ return 0; }\n")
+        self.lane.repo_root = repo
+        self.lane.scratch = os.path.join(repo, "scan-out", "fuzz")
+        self.db.execute("DELETE FROM fuzz_targets")
+        self.lane._plan_targets()
+        self.assertEqual(
+            [r[0] for r in self.db.execute("SELECT source_path FROM fuzz_targets")],
+            ["fuzz/vp_fuzz_message.c"])
 
     def test_stop_cancels_a_running_recipe_build(self):
 
