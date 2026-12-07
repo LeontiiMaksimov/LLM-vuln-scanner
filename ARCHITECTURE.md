@@ -142,11 +142,13 @@ artifact -> run once to get its stack -> one input per distinct new stack
   processed.** A shallow bug can write dozens of files in a slice;
   taking "the first few" would let it hide a rarer bug found in the
   same slice.
-- **Stack hash** = bug class + the top three frames that are not
-  sanitizer or libc runtime (function and file name; no addresses or
-  line numbers, so a recompile hashes alike). The same defect reached by
-  a different call path or harness can hash differently; those are
-  merged later, in the report, as "also reproduced through ...".
+- **Stack hash** = bug class + the top three frames in target code
+  (function and file name; no addresses or line numbers, so a recompile
+  hashes alike). The harness's own frames below the target do not
+  count, so one shallow bug reached through several harnesses is
+  processed once. The same defect reached by a different call path can
+  hash differently; those are merged later, in the report, as "also
+  reproduced through ...".
 - **Triage** decides whether the target or the harness is at fault.
   Rules come first (e.g. a fault whose top frames are all in the harness
   is a harness bug). Otherwise the model sees the sanitizer report, the

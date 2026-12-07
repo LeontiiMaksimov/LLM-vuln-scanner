@@ -1169,10 +1169,11 @@ SUMMARY: AddressSanitizer: stack-buffer-overflow (/scratch/t/fuzzer+0xffd17) in 
 
 class TestSanitizerParsing(unittest.TestCase):
 
-    def parse(self, text: str, exit_code: int = 1):
+    def parse(self, text: str, exit_code: int = 1,
+              harness: str = "/scratch/t/harness.c"):
         from scanner.fuzz.sanitizer import classify_frames, parse_report
         report = parse_report(text, exit_code)
-        classify_frames(report, ["/src/repo"], ["/scratch/t/harness.c"])
+        classify_frames(report, ["/src/repo"], [harness])
         return report
 
     def test_asan_report(self):
@@ -1216,6 +1217,14 @@ class TestSanitizerParsing(unittest.TestCase):
         self.assertEqual(first, stack_hash(self.parse(shifted)))
         other = ASAN_REPORT.replace("vp_parse_name", "vp_parse_label")
         self.assertNotEqual(first, stack_hash(self.parse(other)))
+
+    def test_stack_hash_does_not_depend_on_the_harness_that_reached_the_bug(self):
+        from scanner.fuzz.sanitizer import stack_hash
+        first = stack_hash(self.parse(ASAN_REPORT))
+        project_harness = ASAN_REPORT.replace(
+            "/scratch/t/harness.c", "/src/repo/fuzz/vp_fuzz_message.c")
+        self.assertEqual(first, stack_hash(self.parse(
+            project_harness, harness="/src/repo/fuzz/vp_fuzz_message.c")))
 
     def test_fault_in_harness_is_recognised_without_a_model(self):
         from scanner.fuzz.sanitizer import rule_triage

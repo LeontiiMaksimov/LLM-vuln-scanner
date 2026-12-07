@@ -315,12 +315,26 @@ _TYPE_CLASS = {
 
 def stack_hash(report: SanitizerReport, depth: int = 3) -> str:
     """
-    Identity of a crash: bug class plus the top `depth` frames that are
-    not sanitizer/libc runtime (function name and file name; no line
-    numbers or addresses, so recompiles and neighbouring statements
-    hash alike). Falls back to whatever frames exist.
+    Identity of a crash: bug class plus the top `depth` frames in target
+    code (function name and file name; no line numbers or addresses, so
+    recompiles and neighbouring statements hash alike).
+
+    Harness frames below the first target frame (the harness's call into
+    the target) do not count: with them, a shallow bug reached through
+    two harnesses (every generated one has an LLVMFuzzerTestOneInput in
+    a harness.c) hashed differently per harness, and each copy was
+    reproduced, minimised and triaged again. A same-stack crash through
+    another harness is still re-examined where that can change the
+    verdict (see FuzzLane._is_duplicate_stack). Harness frames above
+    the target, where the fault is in harness code the target called
+    back, still count. Falls back to whatever frames exist.
     """
     frames = [f for f in report.frames if f.origin in ("target", "harness")]
+    first_target = next(
+        (i for i, f in enumerate(frames) if f.origin == "target"), None)
+    if first_target is not None:
+        frames = frames[:first_target] + [
+            f for f in frames[first_target:] if f.origin == "target"]
     if not frames:
         frames = [f for f in report.frames if f.origin != "runtime"] or report.frames
     parts = [_TYPE_CLASS.get(report.bug_type, report.bug_type)]
