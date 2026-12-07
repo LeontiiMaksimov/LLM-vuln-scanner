@@ -56,6 +56,7 @@ from rich.logging import RichHandler
 from rich.markup import escape
 
 from scanner.config import (
+    LLM_ROLES,
     Config, apply_workdir, load_config, validate_environment,
 )
 from scanner.db import (
@@ -88,6 +89,17 @@ logger = logging.getLogger("scanner")
 
 # ─── Logging setup ───────────────────────────────────────────
 
+class _PlainConsoleHandler(logging.Handler):
+    """Writes a record to the console as-is: no wrapping, no columns."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            console.print(self.format(record), markup=False, highlight=False,
+                          soft_wrap=True, style="bold red")
+        except Exception:
+            self.handleError(record)
+
+
 def setup_logging(level: str, log_file: str) -> None:
     """Configure logging with both Rich console output and file output."""
     log_level = getattr(logging, level.upper(), logging.INFO)
@@ -112,7 +124,15 @@ def setup_logging(level: str, log_file: str) -> None:
         markup=False,
     )
     rich_handler.setLevel(log_level)
+    # Messages logged with extra={'plain': True} (a reproduced crash, with
+    # its reproduce command) bypass Rich's column layout, which would
+    # wrap the command mid-word and make it impossible to copy.
+    rich_handler.addFilter(lambda record: not getattr(record, 'plain', False))
+    plain_handler = _PlainConsoleHandler()
+    plain_handler.setLevel(log_level)
+    plain_handler.addFilter(lambda record: getattr(record, 'plain', False))
     handlers.append(rich_handler)
+    handlers.append(plain_handler)
 
     root = logging.getLogger()
     root.setLevel(log_level)
@@ -251,6 +271,105 @@ class ReportDaemon(_Periodic):
             fuzz=self.lane.summary() if self.lane else None,
             llm=self.llm.stats_summary() if self.llm else None,
         )
+
+
+class ProgressDaemon(_Periodic):
+    """
+    One readable line every logging.progress_interval_seconds: what is
+    being done, how far it got, what was found, and a rough ETA. The same
+    numbers go to the status file under "progress".
+    """
+
+    def __init__(self, db: sqlite3.Connection, config: Config,
+                 status: StatusWriter, llm: Optional[LLMRouter]):
+        super().__init__(config.logging.progress_interval_seconds)
+        self.db = db
+        self.config = config
+        self.status = status
+        self.llm = llm
+        self.lane: Optional[FuzzLane] = None
+        self._started = time.time()
+        self._done_at_start: Optional[int] = None
+
+    def snapshot(self) -> dict:
+        db = self.db
+        min_tokens = self.config.filtering.min_function_tokens
+        f_total, f_done, f_failed = db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(f.scan_status NOT IN ('pending', 'analyzing')), 0), "
+            "COALESCE(SUM(f.scan_status = 'error'), 0) "
+            "FROM functions f JOIN files fi ON f.file_id = fi.id "
+            "WHERE fi.is_generated = 0 AND fi.is_test = 0 AND f.token_count >= ?",
+            (min_tokens,)).fetchone()
+        g_total, g_done = db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(scan_status NOT IN ('pending', 'analyzing')), 0) "
+            "FROM function_groups").fetchone()
+        tiers = {tier: 0 for tier in ('crash_reproduced', 'executed_check',
+                                      'judge_confirmed', 'unverified')}
+        for tier, n in db.execute(
+                "SELECT evidence_tier, COUNT(*) FROM llm_findings "
+                "WHERE evidence_tier IN ('crash_reproduced', 'executed_check') "
+                "OR COALESCE(verification_status, '') NOT IN ('FALSE_POSITIVE', 'LIKELY_FALSE') "
+                "GROUP BY evidence_tier"):
+            if tier in tiers:
+                tiers[tier] = n
+        fuzz = db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(status IN ('ready', 'running')), 0), "
+            "COALESCE(SUM(executions), 0) FROM fuzz_targets").fetchone()
+        crashes = db.execute(
+            "SELECT COUNT(*) FROM fuzz_crashes WHERE status = 'reproduced'").fetchone()[0]
+
+        done = f_done + g_done
+        remaining = (f_total - f_done) + (g_total - g_done)
+        if self._done_at_start is None:
+            self._done_at_start = done
+        elapsed = max(1.0, time.time() - self._started)
+        rate = (done - self._done_at_start) / elapsed * 3600   # items/hour
+        snap = {
+            'phase': self.status._data.get('phase'),
+            'step': self.status._data.get('pass_name'),
+            'functions_done': f_done, 'functions_total': f_total,
+            'functions_failed': f_failed,
+            'groups_done': g_done, 'groups_total': g_total,
+            'items_per_hour': round(rate, 1),
+            'eta_hours': round(remaining / rate, 2) if rate > 0 and remaining else None,
+            'findings_by_tier': tiers,
+            'fuzz_targets': fuzz[0], 'fuzz_targets_active': fuzz[1],
+            'fuzz_executions': int(fuzz[2]), 'crashes_reproduced': crashes,
+        }
+        if self.llm is not None:
+            snap['model_calls'] = sum(c.stats.total_requests for c in self.llm.clients())
+            snap['model_failures'] = sum(c.stats.failed_requests for c in self.llm.clients())
+        return snap
+
+    @staticmethod
+    def format(snap: dict) -> str:
+        parts = [f"Progress [{snap.get('step') or snap.get('phase') or '?'}]"]
+        if snap['functions_total']:
+            parts.append(
+                f"functions {snap['functions_done']}/{snap['functions_total']}"
+                + (f" ({snap['functions_failed']} failed)" if snap['functions_failed'] else "")
+                + f", groups {snap['groups_done']}/{snap['groups_total']}")
+        t = snap['findings_by_tier']
+        parts.append(
+            f"raw findings (before merging): {t['crash_reproduced']} reproduced crash, "
+            f"{t['executed_check']} executed check, {t['judge_confirmed']} "
+            f"judge-confirmed, {t['unverified']} unverified")
+        if snap['fuzz_targets']:
+            parts.append(
+                f"fuzz: {snap['fuzz_targets_active']}/{snap['fuzz_targets']} targets "
+                f"active, {snap['fuzz_executions']:,} execs")
+        if 'model_calls' in snap:
+            parts.append(f"model: {snap['model_calls']} calls"
+                         + (f", {snap['model_failures']} failed" if snap['model_failures'] else ""))
+        if snap['eta_hours'] is not None:
+            parts.append(f"{snap['items_per_hour']:.0f} items/h, LLM lane ETA "
+                         f"~{snap['eta_hours']:.1f} h")
+        return " | ".join(parts)
+
+    def tick(self) -> None:
+        snap = self.snapshot()
+        logger.info("%s", self.format(snap))
+        self.status.update(progress=snap)
 
 
 # ─── Signals ─────────────────────────────────────────────────
@@ -696,6 +815,7 @@ async def run_scan(
     )
     snapshot_daemon.start()
     report_daemon = ReportDaemon(db, config, status, llm)
+    progress_daemon = ProgressDaemon(db, config, status, llm)
     lane: Optional[FuzzLane] = None
 
     # ─── Header ──────────────────────────────────────────────
@@ -716,7 +836,12 @@ async def run_scan(
         console.print("Model:   [yellow]none (not needed for this run)")
     _log_fuzz_state(caps, fuzz_wanted, fuzz_off_reason)
     console.print(f"DB:      [yellow]{escape(config.database.path)}")
-    console.print(f"Reports: [yellow]{escape(config.output.reports_dir)}")
+    console.print(f"Reports: [yellow]{escape(config.output.reports_dir)}[/] "
+                  f"({escape(config.target.project_name)}_latest.html is "
+                  f"rewritten as the scan runs)")
+    console.print(f"Log:     [yellow]{escape(config.logging.log_file)}")
+    if status_file:
+        console.print(f"Status:  [yellow]{escape(status_file)}")
     console.print()
 
     def interim_report(reason: str) -> None:
@@ -766,6 +891,7 @@ async def run_scan(
             report_daemon.lane = lane
             await lane.start()
         report_daemon.start()
+        progress_daemon.start()
 
         engine = None
         if fuzz_only:
@@ -803,6 +929,7 @@ async def run_scan(
                         "LLM analysis finished; %d fuzz target(s) still to "
                         "build or run - giving each one slice (%ds).",
                         waiting, config.fuzzing.slice_seconds)
+                status.update(pass_name='fuzzing_remaining_targets')
                 finishing = asyncio.create_task(lane.finish())
                 while not finishing.done():
                     await engine.run_pending_variants()
@@ -847,6 +974,7 @@ async def run_scan(
                         f"in total; judged: {stats}")
 
         # ─── PHASE D: REPORT ─────────────────────────────────
+        await progress_daemon.stop()
         await report_daemon.stop()
         console.rule("[bold]Phase D: Generate reports")
         status.update(phase='D')
@@ -929,9 +1057,46 @@ async def run_scan(
         return 1
 
     finally:
+        await progress_daemon.stop()
         await report_daemon.stop()
         await snapshot_daemon.stop()
         db.close()
+
+
+def _lane_plan(config: Config) -> list[str]:
+    """One line per lane: what a scan with this config will do."""
+    individual = config.passes.individual_analysis
+    llm_parts = []
+    if individual.enabled:
+        gating = (f", gated by relevance (always: {', '.join(individual.core_lenses)})"
+                  if individual.lens_gating else "")
+        llm_parts.append(f"{len(individual.lenses)} lenses per function{gating}")
+    if config.passes.grouped_analysis.enabled:
+        llm_parts.append("call chains analysed together")
+    if config.analysis.variant_analysis:
+        llm_parts.append("variant search after each confirmed bug")
+    if config.passes.architecture_analysis:
+        llm_parts.append("per-module architecture review")
+    if config.passes.judge_verification:
+        llm_parts.append("every finding judged")
+    fuzz = config.fuzzing
+    fuzz_parts = []
+    if fuzz.use_existing_harnesses:
+        fuzz_parts.append("harnesses found in the repository")
+    if fuzz.generate_harnesses:
+        fuzz_parts.append(f"up to {fuzz.max_generated_targets} model-written harnesses")
+    if fuzz.hypotheses:
+        fuzz_parts.append(f"up to {fuzz.max_hypothesis_targets} targets aimed at LLM findings")
+    budget = config.analysis.time_budget_hours
+    return [
+        "LLM lane:  " + ("; ".join(llm_parts) or "nothing enabled"),
+        "Fuzz lane: " + ("; ".join(fuzz_parts) or "nothing enabled")
+        + f"; {fuzz.slice_seconds}s slices, at most "
+          f"{fuzz.max_seconds_per_target / 3600:g} h per target",
+        "Budget:    " + (f"{budget:g} h, best targets first, then judge and report"
+                         if budget else "none (runs until everything is analysed; "
+                         "--time-budget HOURS to cap it)"),
+    ]
 
 
 async def run_check(config: Config, no_fuzz: bool = False) -> int:
@@ -941,17 +1106,27 @@ async def run_check(config: Config, no_fuzz: bool = False) -> int:
     - without scanning anything.
     """
     console.rule("[bold cyan]Preflight check")
+    console.print(f"Target:  {escape(config.target.repo_root)} "
+                  f"(project name {escape(config.target.project_name)!r}, "
+                  f"languages {', '.join(config.target.languages)})")
     errors, warnings = validate_environment(config, check_llm=True)
 
     if not errors:
         try:
             llm = LLMRouter(config.llm, debug=config.debug)
             for client in llm.clients():
+                try:
+                    # Show the model a blank llm.model resolves to.
+                    await asyncio.to_thread(client.backend.resolve_model)
+                except Exception:
+                    pass
+                roles = [role for role in LLM_ROLES if llm.client(role) is client]
                 console.print(
                     f"Model:   [green]{escape(client.backend.describe())}[/] "
                     f"(context window {client.context_window():,} tokens, "
-                    f"{client.config.max_concurrent_requests} concurrent requests)")
-            console.print(f"Roles:   {escape(llm.describe())}")
+                    f"{client.config.max_concurrent_requests} concurrent requests)"
+                    + ("" if len(roles) == len(LLM_ROLES)
+                       else f" for {', '.join(roles)}"))
             if not llm.judge_is_independent():
                 console.print(
                     "         judge = same model as the finder; an independent "
@@ -977,8 +1152,11 @@ async def run_check(config: Config, no_fuzz: bool = False) -> int:
                 f"         {config.fuzzing.effective_workers} fuzz workers, "
                 f"scratch dir {config.fuzzing.scratch_dir}")
 
+    for line in _lane_plan(config):
+        console.print(escape(line), highlight=False)
     console.print(f"DB:      {escape(config.database.path)}")
     console.print(f"Reports: {escape(config.output.reports_dir)}")
+    console.print(f"Log:     {escape(config.logging.log_file)}")
     for w in warnings:
         console.print(f"[yellow]warning:[/] {escape(w)}", highlight=False)
     for e in errors:
@@ -992,84 +1170,154 @@ async def run_check(config: Config, no_fuzz: bool = False) -> int:
 
 # ─── CLI entry ───────────────────────────────────────────────
 
+EXIT_CODES_HELP = """\
+exit codes:
+  0    finished (also: stopped at the time budget; see the report for what is left)
+  1    the scan failed unexpectedly (see the log; an interim report is written)
+  2    the model endpoint is not usable at startup
+  4    configuration or environment problem (the message names the key or tool)
+  5    bad command-line arguments
+  6    database schema missing or incompatible
+  7    the model endpoint stopped answering mid-scan (fix it, then --resume)
+  130  interrupted (Ctrl-C / SIGTERM; rerun with --resume to continue)
+
+shortest path, no config file (writes everything under ./scan-out):
+  python -m scanner.main --target /path/to/code --backend strata --check
+  python -m scanner.main --target /path/to/code --backend strata --time-budget 2
+"""
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m scanner.main",
-        description="LLM + fuzzing vulnerability scanner"
+        description="LLM + fuzzing vulnerability scanner. Reads a C/C++ (or "
+                    "other) codebase with a local model, fuzzes it with "
+                    "libFuzzer at the same time, and writes HTML/SARIF/JSON "
+                    "reports ranked by evidence.",
+        epilog=EXIT_CODES_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument(
-        '--config', required=True,
-        help='Path to config.yaml'
+    where = parser.add_argument_group("what to scan and where output goes")
+    where.add_argument(
+        '--config', metavar='FILE',
+        help='Config file (see config.example.yaml). Optional: without it '
+             'built-in defaults are used, --target is required and output '
+             'goes to ./scan-out unless --workdir says otherwise.'
     )
-    parser.add_argument(
-        '--target',
-        help='Override target.repo_root from config'
+    where.add_argument(
+        '--target', metavar='PATH',
+        help='Source tree to scan; overrides target.repo_root.'
     )
-    parser.add_argument(
-        '--workdir',
+    where.add_argument(
+        '--workdir', metavar='DIR',
         help='Keep everything the scanner writes (database, snapshots, '
              'reports, log, fuzzing scratch) under this directory, '
              'overriding the paths in the config.'
     )
-    parser.add_argument(
+    model = parser.add_argument_group(
+        "model endpoint (override the config's llm section)")
+    model.add_argument(
+        '--backend', choices=('strata', 'ollama', 'openai'),
+        help='strata: a Strata-launched server (default URL '
+             'http://127.0.0.1:8080/v1); ollama: the Ollama API '
+             '(http://127.0.0.1:11434); openai: any OpenAI-compatible '
+             'server (give --base-url).'
+    )
+    model.add_argument(
+        '--base-url', metavar='URL',
+        help='Model server URL, e.g. http://127.0.0.1:8080/v1 (for ollama: '
+             'its host, e.g. http://127.0.0.1:11434).'
+    )
+    model.add_argument(
+        '--model', metavar='NAME',
+        help='Model name. Optional for strata/openai (the first model the '
+             'server lists is used); required for ollama.'
+    )
+    mode = parser.add_argument_group("what to run")
+    mode.add_argument(
         '--check', action='store_true',
         help='Preflight only: verify the model endpoint(s) and the fuzzing '
              'toolchain, print what the scan would use, and exit.'
     )
-    parser.add_argument(
+    mode.add_argument(
         '--resume', action='store_true',
         help='Continue the scan in the existing database: finished work is '
              'kept, interrupted and failed items are retried. Without this '
              'flag an existing database is moved aside and a new scan starts.'
     )
-    parser.add_argument(
+    mode.add_argument(
         '--time-budget', type=float, default=None, metavar='HOURS',
         help='Stop analysis and fuzzing after this many hours (best targets '
              'are done first), then judge and report. Overrides '
              'analysis.time_budget_hours. Continue later with --resume.'
     )
-    parser.add_argument(
+    mode.add_argument(
         '--no-fuzz', action='store_true',
         help='LLM-only scan: do not start the fuzzing lane.'
     )
-    parser.add_argument(
+    mode.add_argument(
         '--fuzz-only', action='store_true',
         help='Run the fuzzing lane without LLM analysis passes. With '
              '--resume this keeps fuzzing the targets of an earlier scan.'
     )
-    parser.add_argument(
+    mode.add_argument(
         '--dry-run', action='store_true',
         help='Run Phase A (understand) + Phase D (report) only: no model, '
-             'no fuzzing. Useful for testing the pipeline, config and SAST '
-             'integration.'
+             'no fuzzing. Shows what would be scanned (files, functions, '
+             'priorities) in minutes.'
     )
-    parser.add_argument(
-        '--passes', type=str, default=None,
+    mode.add_argument(
+        '--passes', type=str, default=None, metavar='N,N',
         help='Comma-separated list of pass numbers to run (e.g. "0,1,2,3"). '
              'Operates on the existing database; later passes require the '
              'earlier ones to have been run.'
     )
-    parser.add_argument(
-        '--status-file', type=str, default=None,
-        help='Path to write JSON status (e.g. /run/vuln-scanner/status.json) '
-             'for external monitoring.'
+    mode.add_argument(
+        '--status-file', type=str, default=None, metavar='PATH',
+        help='Write JSON status (phase, progress, findings by tier, fuzzing '
+             'counters, report path) here for external monitoring. Default '
+             'with --workdir: DIR/status.json.'
     )
     return parser.parse_args(argv)
+
+
+def _cli_overrides(args: argparse.Namespace, have_config: bool) -> dict:
+    """The llm settings given on the command line, as config overrides."""
+    llm: dict = {}
+    backend = args.backend or (None if have_config else 'strata')
+    if backend:
+        llm['backend'] = backend
+    if args.base_url:
+        if (backend or '') == 'ollama':
+            llm['host'] = args.base_url
+        else:
+            llm['base_url'] = args.base_url
+    if args.model is not None:
+        llm['model'] = args.model
+    return {'llm': llm} if llm else {}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
 
+    if args.config is None and not args.target:
+        print("error: give --target PATH (and optionally --config FILE). "
+              "Run with --help for an example.", file=sys.stderr)
+        return 5
     try:
-        config = load_config(args.config)
+        config = load_config(args.config, target=args.target,
+                             overrides=_cli_overrides(args, args.config is not None))
     except (FileNotFoundError, ValueError) as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        return 1
+        print(f"error: {e}", file=sys.stderr)
+        return 4
 
-    if args.target:
-        config.target.repo_root = str(Path(args.target).resolve())
-    if args.workdir:
-        apply_workdir(config, args.workdir)
+    workdir = args.workdir
+    if workdir is None and args.config is None:
+        workdir = 'scan-out'
+    if workdir:
+        apply_workdir(config, workdir)
+    if config.workdir and args.status_file is None:
+        args.status_file = str(Path(config.workdir) / 'status.json')
     if args.time_budget is not None:
         config.analysis.time_budget_hours = max(0.0, args.time_budget)
 
@@ -1113,6 +1361,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             code = loop.run_until_complete(task)
         except asyncio.CancelledError:
             code = 130
+        if code in (7, 130) and not args.dry_run:
+            console.print(f"To continue this scan: [bold]{escape(_resume_command(argv))}",
+                          soft_wrap=True)
         return code
     finally:
         try:
@@ -1130,6 +1381,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             sys.stdout.flush()
             sys.stderr.flush()
             os._exit(code)
+
+
+def _resume_command(argv: Optional[list[str]]) -> str:
+    """The command line that continues the scan just stopped."""
+    import shlex
+    wrapper = os.environ.get('SCANNER_RESUME_COMMAND')   # scripts/run-scan.sh
+    if wrapper:
+        return wrapper.strip() + ("" if "--resume" in wrapper.split() else " --resume")
+    args = list(sys.argv[1:] if argv is None else argv)
+    if '--resume' not in args:
+        args.append('--resume')
+    return " ".join([sys.executable, "-m", "scanner.main"]
+                    + [shlex.quote(a) for a in args])
 
 
 def _cancel_remaining_tasks(loop: asyncio.AbstractEventLoop) -> None:

@@ -12,6 +12,7 @@ Why dataclasses instead of pydantic:
 
 from __future__ import annotations
 import dataclasses
+import difflib
 import logging
 import os
 import typing
@@ -43,7 +44,7 @@ DEFAULT_BASE_URLS = {
 LEGACY_KEYS = frozenset({
     "target.project_type", "passes.callgraph", "llm.max_retries",
     "limits.ast_cache_mb", "limits.gpu_temp_pause_celsius",
-    "limits.gpu_temp_abort_celsius", "logging.progress_interval_seconds",
+    "limits.gpu_temp_abort_celsius",
 })
 
 # The roles an LLM call can have. Each can be routed to its own endpoint
@@ -54,14 +55,20 @@ LLM_ROLES = ("analysis", "judge", "harness", "crash_triage")
 @dataclass
 class TargetConfig:
     repo_root: str
-    project_name: str = "Unknown"
-    languages: list[str] = field(default_factory=lambda: ["c"])
+    # Names the report files (<project>_latest.html, ...). Blank = the
+    # name of the repo_root directory.
+    project_name: str = ""
+    languages: list[str] = field(default_factory=lambda: ["c", "cpp"])
 
     def __post_init__(self):
         # Resolve to absolute path so all later code can rely on it
-        self.repo_root = str(Path(self.repo_root).resolve())
+        self.repo_root = str(Path(self.repo_root).expanduser().resolve())
         if not Path(self.repo_root).is_dir():
-            raise ValueError(f"repo_root not a directory: {self.repo_root}")
+            raise ValueError(
+                f"target.repo_root is not a directory: {self.repo_root}. "
+                f"Set it in the config or pass --target PATH.")
+        if not self.project_name:
+            self.project_name = Path(self.repo_root).name or "project"
 
 
 @dataclass
@@ -307,7 +314,7 @@ class RiskScoringConfig:
 @dataclass
 class SemgrepConfig:
     enabled: bool = True
-    binary: str = "/usr/bin/semgrep"
+    binary: str = "semgrep"
     configs: list[str] = field(default_factory=lambda: ["auto", "p/security-audit"])
     timeout_seconds: int = 3600
     max_target_bytes: int = 5_000_000
@@ -316,13 +323,13 @@ class SemgrepConfig:
 @dataclass
 class CflowConfig:
     enabled: bool = True
-    binary: str = "/usr/bin/cflow"
+    binary: str = "cflow"
 
 
 @dataclass
 class BanditConfig:
     enabled: bool = False
-    binary: str = "/usr/local/bin/bandit"
+    binary: str = "bandit"
 
 
 @dataclass
@@ -365,6 +372,9 @@ class LoggingConfig:
     level: str = "INFO"
     log_file: str = "/var/log/vuln-scanner/scanner.log"
     log_individual_findings: bool = False
+    # One progress line (and a status-file update) this often while
+    # Phases B and C run. 0 = off.
+    progress_interval_seconds: int = 60
 
 
 @dataclass
@@ -584,6 +594,9 @@ class Config:
     limits: LimitsConfig = field(default_factory=LimitsConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
+    # Keep everything the scanner writes under this one directory
+    # (as --workdir does); overrides the individual paths above.
+    workdir: Optional[str] = None
 
 
 def _build_dataclass(cls, data: Optional[dict], path: str = ""):
@@ -612,7 +625,9 @@ def _build_dataclass(cls, data: Optional[dict], path: str = ""):
         if dotted in LEGACY_KEYS:
             logger.info("Config key '%s' has no effect any more; it can be removed", dotted)
         else:
-            logger.warning("Ignoring unknown config key '%s'", dotted)
+            close = difflib.get_close_matches(key, list(hints), n=1, cutoff=0.6)
+            hint = f" - did you mean '{path + '.' if path else ''}{close[0]}'?" if close else ""
+            logger.warning("Ignoring unknown config key '%s'%s", dotted, hint)
 
     for name, field_type in hints.items():
         if name not in data:
@@ -725,9 +740,17 @@ def _dict_value_dataclass(tp) -> Optional[type]:
     return None
 
 
-def load_config(path: str) -> Config:
+def load_config(path: Optional[str], target: Optional[str] = None,
+                overrides: Optional[dict] = None) -> Config:
     """
     Load and validate config.yaml.
+
+    path:      the YAML file, or None for the built-in defaults (then
+               `target` is required).
+    target:    --target; replaces target.repo_root, which then need not
+               be set (or exist) in the file.
+    overrides: {"section": {"key": value}} applied on top of the file
+               (command-line flags such as --backend).
 
     Config files written for the Ollama-only v1 scanner load unchanged:
     every section added since has defaults, and `llm.backend` defaults
@@ -735,23 +758,52 @@ def load_config(path: str) -> Config:
 
     Raises:
         FileNotFoundError: if the config file doesn't exist
-        ValueError: if required fields are missing or invalid
+        ValueError: if required fields are missing or invalid (the
+            message names the key)
     """
-    config_path = Path(path)
-    if not config_path.is_file():
-        raise FileNotFoundError(f"Config file not found: {path}")
+    raw: Any = {}
+    if path is not None:
+        config_path = Path(path)
+        if not config_path.is_file():
+            raise FileNotFoundError(
+                f"Config file not found: {path}. Create one with: "
+                f"cp config.example.yaml config.yaml")
+        try:
+            with open(config_path, 'r') as f:
+                raw = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            raise ValueError(f"{path} is not valid YAML: {e}") from e
+        except OSError as e:
+            raise ValueError(f"Cannot read {path}: {e}") from e
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValueError(f"Config file {path} must be a mapping of sections "
+                             f"(target:, llm:, ...)")
 
-    with open(config_path, 'r') as f:
-        raw = yaml.safe_load(f)
+    raw_target = raw.get('target')
+    if raw_target is None:
+        raw_target = raw['target'] = {}
+    if not isinstance(raw_target, dict):
+        raise ValueError("Config section 'target' must be a mapping")
+    if target:
+        raw_target['repo_root'] = target
+    if 'repo_root' not in raw_target:
+        raise ValueError(
+            "No target: set target.repo_root in the config or pass --target PATH")
 
-    if not isinstance(raw, dict):
-        raise ValueError(f"Config file {path} is empty or not a mapping")
-
-    # The 'target' section is the only truly required field
-    if 'target' not in raw or not isinstance(raw['target'], dict):
-        raise ValueError("Config must have a 'target' section")
-    if 'repo_root' not in raw['target']:
-        raise ValueError("Config must specify target.repo_root")
+    for section, values in (overrides or {}).items():
+        current = raw.get(section)
+        if not isinstance(current, dict):
+            current = raw[section] = {}
+        if section == 'llm' and 'backend' in values and \
+                str(current.get('backend', 'ollama')).lower() != values['backend']:
+            # Another backend on the command line must not inherit the
+            # file's endpoint or model name for the old one.
+            for key in ('base_url', 'model'):
+                if key not in values:
+                    current.pop(key, None)
+        current.update(values)
 
     # The built-in default model is an Ollama tag. An OpenAI-compatible
     # backend with no model configured means "ask the server".
@@ -761,7 +813,10 @@ def load_config(path: str) -> Config:
         if backend != 'ollama' and 'model' not in llm_raw:
             llm_raw['model'] = ""
 
-    return _build_dataclass(Config, raw)
+    config = _build_dataclass(Config, raw)
+    if config.workdir:
+        apply_workdir(config, os.path.expanduser(config.workdir))
+    return config
 
 
 def apply_workdir(config: Config, workdir: str) -> None:
@@ -774,6 +829,7 @@ def apply_workdir(config: Config, workdir: str) -> None:
     no root-owned directories needed.
     """
     root = Path(workdir).resolve()
+    config.workdir = str(root)
     config.database.path = str(root / "scan.db")
     config.database.snapshot_dir = str(root / "snapshots")
     config.output.reports_dir = str(root / "reports")
@@ -823,7 +879,8 @@ def validate_environment(
 
     # --- database.path on tmpfs? ---
     db_dir = os.path.dirname(config.database.path) or '/'
-    if os.path.ismount('/dev/shm') and not config.database.path.startswith('/dev/shm'):
+    if os.path.ismount('/dev/shm') and not config.workdir \
+            and not config.database.path.startswith('/dev/shm'):
         warnings.append(
             "database.path is not on /dev/shm (tmpfs). Fine for small "
             "scans; on a multi-day scan fsync overhead adds up. "
@@ -867,14 +924,17 @@ def validate_environment(
     if config.sast.semgrep.enabled:
         if not _find_sast_binary(config.sast.semgrep.binary, 'semgrep'):
             warnings.append(
-                f"semgrep not found at {config.sast.semgrep.binary} or in PATH. "
-                f"Install with: pip install semgrep"
+                f"semgrep not found ({config.sast.semgrep.binary}); Pass 1 runs "
+                f"without it (optional, adds static-analysis hints). Install "
+                f"into the scanner's venv with: venv/bin/pip install semgrep, "
+                f"or set sast.semgrep.enabled: false"
             )
     if config.sast.cflow.enabled:
         if not _find_sast_binary(config.sast.cflow.binary, 'cflow'):
             warnings.append(
-                f"cflow not found at {config.sast.cflow.binary} or in PATH. "
-                f"Install with: apt install cflow"
+                f"cflow not found ({config.sast.cflow.binary}); the call graph "
+                f"is built from tree-sitter alone (optional). Install with: "
+                f"sudo apt install cflow, or set sast.cflow.enabled: false"
             )
     if config.sast.bandit.enabled:
         if not _find_sast_binary(config.sast.bandit.binary, 'bandit'):
@@ -946,8 +1006,9 @@ def validate_environment(
         except OSError:
             # Not installed, or a PATH entry this user cannot search.
             warnings.append(
-                "nvidia-smi could not be run. If you have an NVIDIA GPU, "
-                "install drivers."
+                "nvidia-smi could not be run, so the GPU could not be checked. "
+                "Ignore this if the model server runs elsewhere or without "
+                "an NVIDIA GPU."
             )
 
     return errors, warnings

@@ -27,6 +27,7 @@ OUTPUTS:
 
 from __future__ import annotations
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -34,6 +35,8 @@ import subprocess
 from typing import Optional
 
 from scanner.config import SastConfig
+
+logger = logging.getLogger(__name__)
 
 
 import shutil
@@ -91,8 +94,7 @@ def run_semgrep(
 
     binary = _resolve_binary(config.semgrep.binary, 'semgrep')
     if not binary:
-        print(f"[sast] Semgrep not found at {config.semgrep.binary} or in PATH. Skipping.")
-        print(f"[sast]   Install with: pip install semgrep")
+        logger.info(f"Semgrep not found at {config.semgrep.binary} or in PATH; skipping it.")
         return 0
 
     cmd = [binary, 'scan']
@@ -116,21 +118,21 @@ def run_semgrep(
             timeout=config.semgrep.timeout_seconds + 60,
         )
     except subprocess.TimeoutExpired:
-        print(f"[sast] Semgrep timed out after {config.semgrep.timeout_seconds}s")
+        logger.warning(f"Semgrep timed out after {config.semgrep.timeout_seconds}s")
         return 0
     except OSError as e:
-        print(f"[sast] Semgrep could not be run: {e}")
+        logger.warning(f"Semgrep could not be run: {e}")
         return 0
 
     # Semgrep returns non-zero on findings; only fail on actual errors
     if result.returncode not in (0, 1):
-        print(f"[sast] Semgrep error: {result.stderr[:500]}")
+        logger.warning(f"Semgrep error: {result.stderr[:500]}")
         return 0
 
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as e:
-        print(f"[sast] Could not parse Semgrep output: {e}")
+        logger.warning(f"Could not parse Semgrep output: {e}")
         return 0
 
     findings = data.get('results', [])
@@ -222,8 +224,7 @@ def run_cflow(
 
     binary = _resolve_binary(config.cflow.binary, 'cflow')
     if not binary:
-        print(f"[sast] cflow not found at {config.cflow.binary} or in PATH. Skipping.")
-        print(f"[sast]   Install with: apt install cflow")
+        logger.info(f"cflow not found at {config.cflow.binary} or in PATH; skipping it.")
         return 0
 
     cursor = db.cursor()
@@ -255,7 +256,7 @@ def run_cflow(
         except subprocess.TimeoutExpired:
             continue
         except OSError as e:
-            print(f"[sast] cflow could not be run: {e}")
+            logger.warning(f"cflow could not be run: {e}")
             break
 
         if result.returncode == 0:
@@ -392,8 +393,7 @@ def run_bandit(
 
     binary = _resolve_binary(config.bandit.binary, 'bandit')
     if not binary:
-        print(f"[sast] Bandit not found at {config.bandit.binary} or in PATH. Skipping.")
-        print(f"[sast]   Install with: pip install bandit")
+        logger.info(f"Bandit not found at {config.bandit.binary} or in PATH; skipping it.")
         return 0
 
     cursor = db.cursor()

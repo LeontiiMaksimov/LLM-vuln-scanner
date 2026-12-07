@@ -1360,17 +1360,25 @@ class FuzzLane:
         confirmed = self._link_hypotheses(crash_id, target, function_id, report, tier)
         self.db.commit()
 
+        # One block, unwrapped on the console so the command can be
+        # copied as it is (see main.setup_logging: extra={'plain': True}).
+        artifacts = os.path.join(
+            self.config.output.reports_dir,
+            f"{self.config.target.project_name}_artifacts", f"crash_{crash_id}")
         bar = "=" * 72
-        logger.warning(bar)
-        logger.warning(
-            "  CRASH REPRODUCED: %s%s", summary[:160],
-            "" if tier == TIER_CRASH else "  [harness validity unverified]")
-        logger.warning("  target: %s   input: %d bytes   reproduced %d/%d",
-                       target["name"], os.path.getsize(reproducer), runs, runs)
-        logger.warning("  reproduce: %s", repro_command)
+        lines = [
+            bar,
+            f"  CRASH REPRODUCED: {summary[:160]}"
+            + ("" if tier == TIER_CRASH else "  [harness validity unverified]"),
+            f"  target: {target['name']}   input: {os.path.getsize(reproducer)} "
+            f"bytes   reproduced {runs}/{runs}",
+            f"  reproduce: {repro_command}",
+            f"  details:   {artifacts}/REPRODUCE.txt (written with the next report)",
+        ]
         if confirmed:
-            logger.warning("  confirms LLM finding(s): %s", confirmed)
-        logger.warning(bar)
+            lines.append(f"  confirms LLM finding(s): {confirmed}")
+        lines.append(bar)
+        logger.warning("\n".join(lines), extra={"plain": True})
 
         if tier == TIER_CRASH:
             for callback in self.on_confirmed:

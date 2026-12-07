@@ -485,7 +485,7 @@ class OpenAICompatBackend(LLMBackend):
             configured = self.config.context_window
             probed = self.probe_context_window()
             if configured and probed and probed < configured:
-                logger.warning(
+                logger.info(
                     "llm.context_window is %d but %s reports %d tokens per "
                     "request; sizing prompts for %d. (A llama.cpp-based "
                     "server may split its --context across --parallel "
@@ -548,15 +548,19 @@ def create_backend(config: LLMConfig) -> LLMBackend:
     return OpenAICompatBackend(config)
 
 
-_START_HINTS = {
-    "ollama": "Start it with: systemctl start ollama (or `ollama serve`).",
-    "strata": (
-        "Start it with e.g.: strata launch --family qwen --model iq3_s "
-        "--context 128k --parallel 4 --port 8080 --yes --no-tui   "
-        "(check with: strata launch --status)"
-    ),
-    "openai": "Start your OpenAI-compatible server, or fix llm.base_url.",
-}
+def _start_hint(config: LLMConfig) -> str:
+    """What to do when an endpoint does not answer."""
+    if config.backend == "ollama":
+        return ("Start it with: systemctl start ollama (or `ollama serve`), "
+                "or fix llm.host / --base-url.")
+    if config.backend == "strata":
+        port = urlsplit(config.endpoint).port or 8080
+        return (f"Start it with e.g.: strata launch --family qwen --model "
+                f"iq3_s --context 128k --parallel 4 --port {port} --yes "
+                f"--no-tui   (check with: strata launch --status). If it "
+                f"runs on another port, set llm.base_url (or --base-url) "
+                f"to http://127.0.0.1:<port>/v1.")
+    return "Start your OpenAI-compatible server, or fix llm.base_url (or --base-url)."
 
 
 def check_endpoint(config: LLMConfig) -> tuple[list[str], list[str]]:
@@ -579,7 +583,7 @@ def check_endpoint(config: LLMConfig) -> tuple[list[str], list[str]]:
         except Exception as e:
             errors.append(
                 f"Cannot reach Ollama at {config.host}: {e}. "
-                f"{_START_HINTS['ollama']}"
+                f"{_start_hint(config)}"
             )
             return errors, warnings
         available = {m.get('name', '') for m in data.get('models', [])}
@@ -595,7 +599,7 @@ def check_endpoint(config: LLMConfig) -> tuple[list[str], list[str]]:
     try:
         backend.resolve_model()
     except BackendUnavailable as e:
-        errors.append(f"{e}. {_START_HINTS[config.backend]}")
+        errors.append(f"{e}. {_start_hint(config)}")
     except BackendError as e:
         errors.append(str(e))
     else:

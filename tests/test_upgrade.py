@@ -127,6 +127,38 @@ class TestConfigCompatibility(unittest.TestCase):
                 "target": {"repo_root": "/tmp"},
                 "fuzzing": {"slice_secs": 60}}))
         self.assertIn("fuzzing.slice_secs", "\n".join(logs.output))
+        self.assertIn("did you mean 'fuzzing.slice_seconds'", "\n".join(logs.output))
+
+    def test_target_flag_replaces_repo_root_and_names_the_project(self):
+        from scanner.config import load_config
+        # The file's repo_root need not exist when --target is given.
+        cfg = load_config(self.write({"target": {"repo_root": "/no/such/dir"}}),
+                          target=str(FIXTURE))
+        self.assertEqual(cfg.target.repo_root, str(FIXTURE))
+        self.assertEqual(cfg.target.project_name, "vulnparse")
+        # No config file at all: built-in defaults plus the target.
+        cfg = load_config(None, target=str(FIXTURE),
+                          overrides={"llm": {"backend": "strata"}})
+        self.assertEqual((cfg.llm.backend, cfg.llm.model), ("strata", ""))
+        with self.assertRaisesRegex(ValueError, "--target"):
+            load_config(self.write({"llm": {"backend": "strata"}}))
+
+    def test_backend_flag_drops_the_files_endpoint_for_another_backend(self):
+        from scanner.config import load_config
+        path = self.write({"target": {"repo_root": "/tmp"},
+                           "llm": {"backend": "ollama", "model": "gemma:31b"}})
+        cfg = load_config(path, overrides={"llm": {"backend": "strata"}})
+        self.assertEqual((cfg.llm.backend, cfg.llm.model, cfg.llm.endpoint),
+                         ("strata", "", "http://127.0.0.1:8080/v1"))
+
+    def test_workdir_key_relocates_every_output_path(self):
+        from scanner.config import load_config
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out, True)
+        cfg = load_config(self.write({"target": {"repo_root": "/tmp"}, "workdir": out}))
+        for path in (cfg.database.path, cfg.output.reports_dir,
+                     cfg.fuzzing.scratch_dir, cfg.logging.log_file):
+            self.assertTrue(path.startswith(out), path)
 
     def test_strata_preset(self):
         from scanner.config import load_config
@@ -297,7 +329,7 @@ class TestOpenAICompatBackend(unittest.TestCase):
         from scanner.llm_backends import check_endpoint, create_backend
         with FakeLLMServer(context_window=32768) as server:
             config = llm_config(server, context_window=131072)
-            with self.assertLogs("scanner.llm_backends", level="WARNING"):
+            with self.assertLogs("scanner.llm_backends", level="INFO"):
                 self.assertEqual(create_backend(config).context_window(), 32768)
             errors, warnings = check_endpoint(config)
             self.assertEqual(errors, [])
@@ -321,6 +353,8 @@ class TestOpenAICompatBackend(unittest.TestCase):
             backend="strata", base_url="http://127.0.0.1:9", model=""))
         self.assertEqual(len(errors), 1)
         self.assertIn("strata launch", errors[0])
+        # The hint names the port the config points at.
+        self.assertIn("--port 9 ", errors[0])
 
     def test_loopback_bypasses_environment_proxies(self):
         from scanner.llm_backends import create_backend
@@ -1199,6 +1233,10 @@ class TestReportOrdering(unittest.TestCase):
 
         html = build_html(entries, overview, [], "proj <b>", final=False)
         self.assertIn("Interim report", html)
+        # Every entry has an anchor and a row in the index.
+        self.assertIn('id="F1"', html)
+        self.assertIn('href="#F2"', html)
+        self.assertIn('id="search"', html)
         self.assertIn("proj &lt;b&gt;", html)
         self.assertLess(html.index("REPRODUCED CRASH"), html.index("Judge-confirmed (not executed) (1)"))
         self.assertIn("cd /w &amp;&amp; ./fuzzer input", html)
@@ -1922,6 +1960,84 @@ class TestToolchainDetection(unittest.TestCase):
 
 
 class TestCommandLine(unittest.TestCase):
+
+    def run_main(self, argv: list[str]) -> tuple[int, str]:
+        import contextlib
+        import io
+        from scanner.main import main
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, err.getvalue()
+
+    def test_user_errors_get_a_message_and_an_exit_code_not_a_traceback(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        code, err = self.run_main([])
+        self.assertEqual(code, 5)
+        self.assertIn("--target", err)
+        code, err = self.run_main(["--config", os.path.join(directory, "nope.yaml")])
+        self.assertEqual(code, 4)
+        self.assertIn("cp config.example.yaml", err)
+        bad = os.path.join(directory, "bad.yaml")
+        with open(bad, "w") as f:
+            f.write("target: [\n")
+        code, err = self.run_main(["--config", bad])
+        self.assertEqual(code, 4)
+        self.assertIn("not valid YAML", err)
+        self.assertNotIn("Traceback", err)
+        code, err = self.run_main(["--target", os.path.join(directory, "missing")])
+        self.assertEqual(code, 4)
+        self.assertIn("not a directory", err)
+
+    def test_help_documents_exit_codes(self):
+        import contextlib
+        import io
+        from scanner.main import parse_args
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            parse_args(["--help"])
+        for text in ("exit codes:", "130", "--backend", "--resume"):
+            self.assertIn(text, out.getvalue())
+
+    def test_check_shows_the_resolved_model_and_what_each_lane_will_do(self):
+        import io
+        from unittest import mock
+        from rich.console import Console
+        import scanner.main as scanner_main
+        from scanner.config import load_config
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, workdir, True)
+        with FakeLLMServer(models=("served-model",)) as server:
+            config = load_config(None, target=str(FIXTURE), overrides={"llm": {
+                "backend": "openai", "base_url": server.base_url},
+                "sast": {"semgrep": {"enabled": False}, "cflow": {"enabled": False}}})
+            from scanner.config import apply_workdir
+            apply_workdir(config, workdir)
+            out = io.StringIO()
+            with mock.patch.object(scanner_main, "console", Console(file=out, width=200)):
+                code = asyncio.run(scanner_main.run_check(config, no_fuzz=True))
+        text = out.getvalue()
+        self.assertEqual(code, 0, text)
+        self.assertIn("openai:served-model", text)
+        self.assertIn("LLM lane:", text)
+        self.assertIn("Fuzz lane:", text)
+        self.assertIn("Ready to scan.", text)
+        self.assertNotIn("/dev/shm", text)        # --workdir: no tmpfs nag
+
+    def test_progress_line(self):
+        from scanner.main import ProgressDaemon
+        line = ProgressDaemon.format({
+            'phase': 'B', 'step': 'analysis', 'functions_done': 10,
+            'functions_total': 40, 'functions_failed': 1, 'groups_done': 2,
+            'groups_total': 5, 'items_per_hour': 120.0, 'eta_hours': 0.3,
+            'findings_by_tier': {'crash_reproduced': 1, 'executed_check': 0,
+                                 'judge_confirmed': 2, 'unverified': 3},
+            'fuzz_targets': 4, 'fuzz_targets_active': 2, 'fuzz_executions': 12345,
+            'crashes_reproduced': 1, 'model_calls': 50, 'model_failures': 2})
+        for text in ("[analysis]", "functions 10/40 (1 failed)", "1 reproduced crash",
+                     "12,345 execs", "2 failed", "ETA ~0.3 h"):
+            self.assertIn(text, line)
 
     def test_flags(self):
         from scanner.main import parse_args

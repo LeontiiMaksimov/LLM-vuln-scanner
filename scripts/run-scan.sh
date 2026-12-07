@@ -45,13 +45,16 @@ if [[ -z "$TARGET" || "$TARGET" == -* ]]; then
     echo ""
     echo "Scanner options: --check --resume --time-budget HOURS --workdir DIR"
     echo "                 --no-fuzz --fuzz-only --dry-run --passes N,N --config FILE"
-    exit 1
+    echo "                 --backend strata|ollama|openai --base-url URL --model NAME"
+    echo "                 (all of them: $VENV/bin/python -m scanner.main --help)"
+    exit 5
 fi
 
 if [[ ! -d "$TARGET" ]]; then
     echo "ERROR: Target is not a directory: $TARGET"
-    exit 1
+    exit 5
 fi
+TARGET="$(cd "$TARGET" && pwd)"
 
 if [[ $EUID -eq 0 ]]; then
     echo "WARNING: running as root. Builds and fuzzers will be dropped to an"
@@ -65,11 +68,13 @@ if [[ ! -x "$VENV/bin/python" ]]; then
     echo "Run setup first:     sudo ./scripts/setup-debian.sh"
     echo "Or by hand:          python3 -m venv $VENV && $VENV/bin/pip install -r $PROJECT_ROOT/requirements.txt"
     echo "Or override:         VENV=/your/venv $0 $TARGET"
-    exit 1
+    exit 4
 fi
 
 # A --config among the passed options wins over $CONFIG (argparse keeps
 # the last one), so only insist on $CONFIG when none was given.
+# Relative paths (--workdir ./scan-out) are relative to where you run
+# this script from.
 CONFIG_GIVEN=0
 USES_WORKDIR=0
 for arg in "$@"; do
@@ -82,7 +87,7 @@ done
 if [[ $CONFIG_GIVEN -eq 0 && ! -f "$CONFIG" ]]; then
     echo "ERROR: Config file not found: $CONFIG"
     echo "Copy and customise: cp $PROJECT_ROOT/config.example.yaml $CONFIG"
-    exit 1
+    exit 4
 fi
 
 # ─── Pre-scan disk space check ───────────────────────────────
@@ -98,8 +103,12 @@ if [[ $USES_WORKDIR -eq 0 && -d /dev/shm ]]; then
 fi
 
 # ─── Launch ──────────────────────────────────────────────────
-cd "$PROJECT_ROOT"
+# Stay in the caller's directory so relative paths mean what they say.
+export PYTHONPATH="$PROJECT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="$VENV/bin:$PATH"
+# What the scanner prints as "to continue this scan" after Ctrl-C.
+SCANNER_RESUME_COMMAND="$(printf '%q ' "$0" "$TARGET" "$@")"
+export SCANNER_RESUME_COMMAND
 
 exec "$VENV/bin/python" -m scanner.main \
     --config "$CONFIG" \
