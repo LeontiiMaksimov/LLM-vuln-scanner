@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Local configuration (copy config.example.yaml -> config.yaml)
+/config.yaml
+
+# Scan state and outputs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+/scan-out/
+/reports/
+/snapshots/
+/llm_debug/
+/fuzz-work/
+*.sarif
+*.log
+
+# Fuzzing artefacts
+corpus/
+crash-*
+leak-*
+oom-*
+timeout-*
+slow-unit-*
+*.profraw
+*.o
+*.a
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
