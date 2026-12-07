@@ -31,6 +31,7 @@ MINIMISATION
 from __future__ import annotations
 import os
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -101,18 +102,20 @@ class FuzzRunner:
         """
         for sub in ("corpus", "seeds", "artifacts"):
             self.sandbox.make_writable_dir(os.path.join(work_dir, sub))
+        corpus = os.path.join(work_dir, "corpus")
+        artifacts = os.path.join(work_dir, "artifacts")
 
         argv = [
-            "./fuzzer",
+            os.path.join(work_dir, "fuzzer"),
             "-fork=1", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1",
             f"-max_total_time={seconds}",
-            "-artifact_prefix=artifacts/",
+            f"-artifact_prefix={artifacts}/",
             "-print_final_stats=1",
             *self._common_args(),
         ]
         if dictionary and os.path.isfile(dictionary) and os.path.getsize(dictionary):
             argv.append(f"-dict={dictionary}")
-        argv += ["corpus", "seeds"]
+        argv += [corpus, os.path.join(work_dir, "seeds")]
 
         result = SliceResult(features=baseline_features)
         plateau = self.config.plateau_seconds
@@ -141,7 +144,10 @@ class FuzzRunner:
 
         run = await self.sandbox.run(
             argv,
-            cwd=work_dir,
+            cwd=self._run_dir(work_dir, fresh=True),
+            # With bubblewrap only these and the run directory are
+            # writable: the fuzzer binary, seeds and build script are not.
+            rw_paths=(corpus, artifacts),
             # libFuzzer stops itself at max_total_time; this is the backstop.
             timeout=seconds + 120,
             cpu_seconds=seconds * 2 + 300,
@@ -170,13 +176,30 @@ class FuzzRunner:
         )
         return result
 
+    def _run_dir(self, work_dir: str, fresh: bool = False) -> str:
+        """
+        The fuzzer's working directory: an empty directory of its own, not
+        the target's work directory. Targets that do file operations with
+        fuzzed names (openssh-portable's sftp-server harness creates,
+        renames, truncates and removes files relative to its cwd) left
+        thousands of files next to the fuzzer, and could rename or delete
+        the fuzzer binary, its corpus or its seeds. Emptied before each
+        slice.
+        """
+        run_dir = os.path.join(work_dir, "run")
+        if fresh and os.path.isdir(run_dir):
+            shutil.rmtree(run_dir, ignore_errors=True)
+        self.sandbox.make_writable_dir(run_dir)
+        return run_dir
+
     # ── Single executions ────────────────────────────────────
 
     async def run_input(self, work_dir: str, input_path: str) -> tuple[RunResult, SanitizerReport]:
         """Run the target once on one input; parse whatever it reports."""
         run = await self.sandbox.run(
-            ["./fuzzer", *self._common_args(), input_path],
-            cwd=work_dir,
+            [os.path.join(work_dir, "fuzzer"), *self._common_args(),
+             os.path.abspath(input_path)],
+            cwd=self._run_dir(work_dir),
             timeout=self.config.input_timeout_seconds * 3 + 60,
             cpu_seconds=self.config.input_timeout_seconds * 3 + 60,
             env=self.env,
@@ -203,12 +226,14 @@ class FuzzRunner:
             return False
         if original_size <= 1:
             return False
+        output_path = os.path.abspath(output_path)
         await self.sandbox.run(
-            ["./fuzzer", "-minimize_crash=1",
+            [os.path.join(work_dir, "fuzzer"), "-minimize_crash=1",
              f"-exact_artifact_path={output_path}",
              f"-max_total_time={self.config.minimize_seconds}",
-             *self._common_args(), input_path],
-            cwd=work_dir,
+             *self._common_args(), os.path.abspath(input_path)],
+            cwd=self._run_dir(work_dir),
+            rw_paths=(os.path.dirname(output_path),),
             timeout=self.config.minimize_seconds + 120,
             cpu_seconds=self.config.minimize_seconds * 2 + 120,
             env=self.env,

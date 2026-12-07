@@ -1973,6 +1973,24 @@ class TestSanitizerParsing(unittest.TestCase):
         self.assertIn("vp_parse_name() at vp_parse.c:13", describe(report))
         self.assertIsNone(rule_triage(report))       # needs a harness review
 
+    def test_sandbox_file_size_limit_and_exit_are_not_memory_faults(self):
+        # openssh-portable's sftp-server harness truncated a file past the
+        # sandbox's RLIMIT_FSIZE; the report said "libFuzzer reported file"
+        # and put it at the top tier, through the project's own harness.
+        from scanner.fuzz.sanitizer import (
+            NON_FAULT_BUG_TYPES, RESOURCE_BUG_TYPES, parse_report)
+        report = parse_report(
+            "==2== ERROR: libFuzzer: file size exceeded\n"
+            "==2== ERROR: libFuzzer: fuzz target exited\n"
+            "    #7 0x7fd2 in truncate64 misc/truncate64.c:29:10\n"
+            "    #8 0x557e in process_setstat /src/repo/sftp-server.c:1030:7\n")
+        self.assertEqual(report.bug_type, "file-size-exceeded")
+        self.assertIn(report.bug_type, RESOURCE_BUG_TYPES)
+        exited = parse_report("==2== ERROR: libFuzzer: fuzz target exited\n"
+                              "    #4 0x7f in exit stdlib/exit.c:138:3\n")
+        self.assertEqual(exited.bug_type, "unexpected-exit")
+        self.assertIn(exited.bug_type, NON_FAULT_BUG_TYPES)
+
     def test_ubsan_report(self):
         from scanner.fuzz.sanitizer import classify
         report = self.parse(UBSAN_REPORT)
@@ -2186,6 +2204,42 @@ class TestHarnessHelpers(unittest.TestCase):
                   for fid, _ in pick_candidates(db, limit=10, per_file=10,
                                                 covered={"sshkey_from_blob"})}
         self.assertEqual(chosen, {"cert_parse", "parse_line"})
+
+
+class TestFuzzRunnerIsolation(unittest.TestCase):
+    """Where a fuzz target runs and what it may write."""
+
+    def test_target_runs_in_its_own_directory(self):
+        # The sftp-server harness creates, renames and deletes files with
+        # fuzzed names relative to its cwd: 4841 files appeared next to
+        # the fuzzer binary, which it could equally have renamed away.
+        from scanner.config import FuzzingConfig
+        from scanner.fuzz.runner import FuzzRunner
+        from scanner.fuzz.sandbox import RunResult
+        calls = []
+
+        class Recorder:
+            def make_writable_dir(self, path):
+                os.makedirs(path, exist_ok=True)
+
+            async def run(self, argv, *, cwd, rw_paths=(), **kwargs):
+                calls.append((argv, cwd, rw_paths))
+                return RunResult(0, "#10 DONE cov: 1 ft: 1\n", False, 1.0)
+
+        work = tempfile.mkdtemp(prefix="vulnscan-runner-")
+        self.addCleanup(shutil.rmtree, work, True)
+        runner = FuzzRunner(FuzzingConfig(), Recorder(), {})
+        asyncio.run(runner.run_slice(work, 5))
+        asyncio.run(runner.run_input(work, os.path.join(work, "artifacts", "crash-1")))
+        asyncio.run(runner.minimize(work, __file__, os.path.join(work, "c", "input.min")))
+        for argv, cwd, rw_paths in calls:
+            self.assertEqual(argv[0], os.path.join(work, "fuzzer"))
+            self.assertNotEqual(os.path.realpath(cwd), os.path.realpath(work))
+            self.assertTrue(cwd.startswith(work))
+            self.assertNotIn(work, rw_paths)
+        self.assertEqual(set(calls[0][2]), {os.path.join(work, "corpus"),
+                                            os.path.join(work, "artifacts")})
+        self.assertIn(f"-artifact_prefix={work}/artifacts/", calls[0][0])
 
 
 class TestSandbox(unittest.TestCase):

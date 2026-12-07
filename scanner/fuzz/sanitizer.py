@@ -174,6 +174,12 @@ def parse_report(output: str, exit_code: int = 1) -> SanitizerReport:
             report.bug_type = 'deadly-signal'
         elif what.startswith('fuzz target exited'):
             report.bug_type = 'unexpected-exit'
+        elif what.startswith('file size exceeded'):
+            # SIGXFSZ: the target wrote (or truncated a file to) more
+            # than the sandbox's file-size limit - openssh-portable's
+            # sftp-server harness does real file operations with fuzzed
+            # names and sizes. The limit, not a memory-safety fault.
+            report.bug_type = 'file-size-exceeded'
         else:
             report.bug_type = re.split(r'[ (]', what, maxsplit=1)[0] or what
 
@@ -376,6 +382,7 @@ _OTHER_TYPES = {
     'requested': ('CWE-789', 'MEDIUM'),
     'deadly-signal': ('CWE-617', 'LOW'),
     'unexpected-exit': ('CWE-705', 'LOW'),
+    'file-size-exceeded': ('CWE-400', 'LOW'),
     'timeout': ('CWE-835', 'LOW'),
     'out-of-memory': ('CWE-789', 'LOW'),
     'memory-leak': ('CWE-401', 'LOW'),
@@ -395,13 +402,14 @@ _OTHER_TYPES = {
 
 # Resource-exhaustion results; reported only on request
 # (fuzzing.report_timeouts_and_ooms).
-RESOURCE_BUG_TYPES = ('timeout', 'out-of-memory')
+RESOURCE_BUG_TYPES = ('timeout', 'out-of-memory', 'file-size-exceeded')
 
 # Results that are real and reproducible but are not memory corruption:
 # even when reported they never reach the crash_reproduced tier, never
 # raise the tier of an LLM finding about memory safety, and are not
-# minimised as crashes.
-NON_FAULT_BUG_TYPES = RESOURCE_BUG_TYPES + ('memory-leak',)
+# minimised as crashes. A target that calls exit() (OpenSSH's fatal())
+# is one: worth a look, not a reproduced memory-safety crash.
+NON_FAULT_BUG_TYPES = RESOURCE_BUG_TYPES + ('memory-leak', 'unexpected-exit')
 
 
 def classify(report: SanitizerReport) -> tuple[str, str]:
