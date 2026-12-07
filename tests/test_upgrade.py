@@ -2971,6 +2971,17 @@ class TestCommandLine(unittest.TestCase):
         for text in ("[analysis]", "functions 10/40 (1 failed)", "1 reproduced crash",
                      "12,345 execs", "2 failed", "ETA ~0.3 h"):
             self.assertIn(text, line)
+        # --fuzz-only analyses nothing; "functions 0/40" read as stuck.
+        line = ProgressDaemon.format({
+            'phase': 'B', 'step': 'fuzz_only', 'functions_done': 0,
+            'functions_total': 40, 'functions_failed': 0, 'groups_done': 0,
+            'groups_total': 5, 'items_per_hour': 0.0, 'eta_hours': None,
+            'findings_by_tier': {'crash_reproduced': 0, 'executed_check': 0,
+                                 'judge_confirmed': 0, 'unverified': 0},
+            'fuzz_targets': 4, 'fuzz_targets_active': 2, 'fuzz_executions': 9,
+            'crashes_reproduced': 0})
+        self.assertNotIn("functions", line)
+        self.assertIn("fuzz: 2/4 targets", line)
 
     def test_flags(self):
         from scanner.main import parse_args

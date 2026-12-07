@@ -345,7 +345,8 @@ class ProgressDaemon(_Periodic):
     @staticmethod
     def format(snap: dict) -> str:
         parts = [f"Progress [{snap.get('step') or snap.get('phase') or '?'}]"]
-        if snap['functions_total']:
+        # --fuzz-only analyses nothing: "functions 0/4215" read as stuck.
+        if snap['functions_total'] and snap.get('step') != 'fuzz_only':
             parts.append(
                 f"functions {snap['functions_done']}/{snap['functions_total']}"
                 + (f" ({snap['functions_failed']} failed)" if snap['functions_failed'] else "")
@@ -358,7 +359,7 @@ class ProgressDaemon(_Periodic):
         if snap['fuzz_targets']:
             parts.append(
                 f"fuzz: {snap['fuzz_targets_active']}/{snap['fuzz_targets']} targets "
-                f"active, {snap['fuzz_executions']:,} execs")
+                f"active, {snap['fuzz_executions']:,} execs in finished slices")
         if 'model_calls' in snap:
             parts.append(f"model: {snap['model_calls']} calls"
                          + (f", {snap['model_failures']} failed" if snap['model_failures'] else ""))
