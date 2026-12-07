@@ -1393,12 +1393,16 @@ class FuzzLane:
         if frame is None:
             return None
         name = re.sub(r'\(.*$', '', frame.function or '').rsplit('::', 1)[-1].strip()
+        # A C++ method defined outside its class is indexed as
+        # "Class::Method"; the frame's own qualification may differ
+        # (namespaces), so match on the last component.
+        qualified = "%::" + re.sub(r'([\\%_])', r'\\\1', name)
         if rel_file:
             row = self.db.execute(
                 "SELECT f.id FROM functions f JOIN files fi ON f.file_id = fi.id "
-                "WHERE fi.path = ? AND f.name = ? ORDER BY "
+                "WHERE fi.path = ? AND (f.name = ? OR f.name LIKE ? ESCAPE '\\') ORDER BY "
                 "(f.start_line <= ? AND f.end_line >= ?) DESC LIMIT 1",
-                (rel_file, name, frame.line, frame.line)).fetchone()
+                (rel_file, name, qualified, frame.line, frame.line)).fetchone()
             if row:
                 return row[0]
             row = self.db.execute(
@@ -1409,7 +1413,8 @@ class FuzzLane:
             if row:
                 return row[0]
         rows = self.db.execute(
-            "SELECT id FROM functions WHERE name = ? LIMIT 2", (name,)).fetchall()
+            "SELECT id FROM functions WHERE name = ? OR name LIKE ? ESCAPE '\\' LIMIT 2",
+            (name, qualified)).fetchall()
         return rows[0][0] if len(rows) == 1 else None
 
     async def _triage(self, target: dict, report: SanitizerReport,
