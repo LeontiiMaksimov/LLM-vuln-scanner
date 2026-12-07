@@ -1080,6 +1080,14 @@ class FuzzLane:
         total_seconds = target["fuzz_seconds"] + result.seconds
         if result.failed:
             status, note = "error", _tail(result.output_tail, 800)
+        elif result.saturated and not new_crashes and not result.artifacts:
+            # libFuzzer counted crashes but saved no input: the children
+            # died without a report, e.g. the code under test calls
+            # _exit() on bad input (openssh's fatal() in sshconfig_fuzz).
+            status, note = "saturated", (
+                "fuzzing processes keep exiting without a crash report (the "
+                "code under test probably calls exit()/_exit() on bad "
+                "input); fix the harness to get deeper")
         elif result.saturated and not new_crashes:
             status, note = "saturated", (
                 "fuzzing keeps hitting the same shallow crash; fix it (or "

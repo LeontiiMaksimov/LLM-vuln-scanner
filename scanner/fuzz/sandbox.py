@@ -77,6 +77,19 @@ def _tasks_of(uid: int) -> int:
     return count
 
 
+def _tmp_parents(paths: list[str]) -> list[str]:
+    """The directories between /tmp and each path under it, parents first."""
+    parents: dict[str, None] = {}
+    for path in paths:
+        path = os.path.abspath(path)
+        if not path.startswith("/tmp/"):
+            continue
+        parts = path.split("/")[2:-1]
+        for i in range(1, len(parts) + 1):
+            parents["/tmp/" + "/".join(parts[:i])] = None
+    return list(parents)
+
+
 def kill_all_children() -> None:
     """SIGKILL every process group the sandbox started that is still live."""
     for pid in list(_LIVE_GROUPS):
@@ -116,6 +129,9 @@ class Sandbox:
     unusable_reason: str = ""
     # (time, count) of the last _tasks_of() for the job user.
     _task_count: tuple[float, int] = (0.0, 0)
+    # Paths under /tmp that jobs with a private /tmp still need to read
+    # (the scratch directory, the target repository): see wrap().
+    read_paths: list[str] = field(default_factory=list)
 
     # ── Construction ─────────────────────────────────────────
 
@@ -236,8 +252,20 @@ class Sandbox:
         rw_paths: tuple[str, ...] = (),
         cpu_seconds: int = 0,
         address_space_mb: int = 0,
+        private_tmp: bool = False,
     ) -> list[str]:
-        """The full command line: isolation wrapper + trampoline + argv."""
+        """
+        The full command line: isolation wrapper + trampoline + argv.
+
+        private_tmp (bubblewrap only): the job gets an empty, writable /tmp
+        of its own instead of the host's read-only one. Fuzz targets
+        often write scratch files to a hard-coded /tmp (openssh-portable's
+        sshconfig harness writes each input to /tmp/sshconfig_fuzz_XXXXXX
+        with mkstemp, ignoring TMPDIR): with a read-only /tmp every input
+        failed before reaching the parser. What the job must still read
+        under /tmp (read_paths, the interpreter, paths in argv) is
+        mounted back read-only; cwd and rw_paths stay writable.
+        """
         trampoline = [
             sys.executable, "-I", TRAMPOLINE,
             "--file-size-mb", str(self.config.max_file_size_mb),
@@ -258,6 +286,15 @@ class Sandbox:
                        "/", "/"]
             if self.filesystem == "bwrap":
                 wrapper += ["--dev", "/dev", "--proc", "/proc"]
+                if private_tmp:
+                    keep = self._tmp_paths_to_keep(argv)
+                    wrapper += ["--perms", "01777", "--tmpfs", "/tmp"]
+                    # Mount points bubblewrap would create as root-only
+                    # directories: make them traversable by the job user.
+                    for parent in _tmp_parents([*keep, cwd, *rw_paths]):
+                        wrapper += ["--perms", "0755", "--dir", parent]
+                    for path in keep:
+                        wrapper += ["--ro-bind-try", path, path]
                 for path in dict.fromkeys((cwd, *rw_paths)):
                     wrapper += ["--bind", path, path]
             if self.network == "bwrap":
@@ -267,6 +304,23 @@ class Sandbox:
             flags = ["-n"] if os.geteuid() == 0 else ["-r", "-n"]
             return ["unshare", *flags, "--", *trampoline]
         return trampoline
+
+    def _tmp_paths_to_keep(self, argv: list[str]) -> list[str]:
+        """Paths under /tmp a job with a private /tmp must still see."""
+        candidates = [*self.read_paths, os.path.dirname(TRAMPOLINE),
+                      sys.prefix, os.path.dirname(sys.executable)]
+        for arg in argv:
+            # A path argument, or the value of -flag=/path.
+            value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
+            if value.startswith("/"):
+                candidates.append(value)
+        keep: list[str] = []
+        for path in candidates:
+            for form in dict.fromkeys((os.path.abspath(path), os.path.realpath(path))):
+                if form.startswith("/tmp/") and os.path.exists(form) \
+                        and not any(form == k or form.startswith(k + "/") for k in keep):
+                    keep = [k for k in keep if not k.startswith(form + "/")] + [form]
+        return sorted(keep)
 
     def process_limit(self) -> int:
         """
@@ -320,6 +374,7 @@ class Sandbox:
         address_space_mb: int = 0,
         env: Optional[dict] = None,
         on_line: Optional[Callable[[str], Optional[bool]]] = None,
+        private_tmp: bool = False,
     ) -> RunResult:
         """
         Run `argv` sandboxed and wait for it.
@@ -331,6 +386,7 @@ class Sandbox:
         command = self.wrap(
             argv, cwd=cwd, rw_paths=rw_paths,
             cpu_seconds=cpu_seconds, address_space_mb=address_space_mb,
+            private_tmp=private_tmp,
         )
         started = time.monotonic()
         try:

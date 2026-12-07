@@ -153,6 +153,7 @@ class FuzzRunner:
             cpu_seconds=seconds * 2 + 300,
             env=self.env,
             on_line=on_line,
+            private_tmp=True,
         )
         result.seconds = run.duration
         result.features = max(state["best"], baseline_features)
@@ -203,6 +204,7 @@ class FuzzRunner:
             timeout=self.config.input_timeout_seconds * 3 + 60,
             cpu_seconds=self.config.input_timeout_seconds * 3 + 60,
             env=self.env,
+            private_tmp=True,
         )
         if run.timed_out:
             # The target hung past libFuzzer's own timeout handling.
@@ -237,6 +239,7 @@ class FuzzRunner:
             timeout=self.config.minimize_seconds + 120,
             cpu_seconds=self.config.minimize_seconds * 2 + 120,
             env=self.env,
+            private_tmp=True,
         )
         try:
             return 0 < os.path.getsize(output_path) < original_size

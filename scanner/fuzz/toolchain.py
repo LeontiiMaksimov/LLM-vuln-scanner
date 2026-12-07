@@ -89,6 +89,10 @@ async def detect(config: FuzzingConfig, repo_root: str,
     if sandbox.unusable_reason:
         return FuzzCapabilities(False, sandbox.unusable_reason)
 
+    # Targets run with a private /tmp; these must stay readable in it.
+    sandbox.read_paths = [os.path.abspath(config.scratch_dir),
+                          os.path.abspath(repo_root)]
+
     caps = FuzzCapabilities(True, sandbox=sandbox, cc=cc, cxx=cxx,
                             warnings=list(sandbox.warnings))
 

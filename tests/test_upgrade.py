@@ -2344,6 +2344,32 @@ class TestSandbox(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(outside, "escaped")), result.output)
         self.assertTrue(os.path.exists(os.path.join(self.work, "inside")))
 
+    def test_targets_get_a_private_writable_tmp(self):
+        """Harnesses write scratch files to a hard-coded /tmp (openssh's
+        sshconfig_fuzz uses mkstemp("/tmp/...")): a run with private_tmp
+        can, without touching the host's /tmp, and still reads what it
+        needs from under /tmp."""
+        if "read-only" not in self.sandbox.describe():
+            self.skipTest("no filesystem isolation on this host (bubblewrap missing)")
+        readable = os.path.join(self.dir, "readable")
+        os.makedirs(readable)
+        with open(os.path.join(readable, "data"), "w") as f:
+            f.write("seen\n")
+        os.chmod(os.path.join(readable, "data"), 0o644)
+        self.sandbox.read_paths = [readable]
+        name = f"/tmp/vulnscan-private-{os.getpid()}"
+        self.addCleanup(lambda: os.path.exists(name) and os.remove(name))
+        script = (f"echo x > {name} && cat {name} && cat {readable}/data "
+                  f"&& echo y > inside")
+        result = self.run_in_sandbox(["sh", "-c", script], private_tmp=True)
+        self.assertTrue(result.ok, result.output)
+        self.assertIn("seen", result.output)
+        self.assertFalse(os.path.exists(name))
+        self.assertTrue(os.path.exists(os.path.join(self.work, "inside")))
+        # Without it, /tmp stays read-only as before.
+        result = self.run_in_sandbox(["sh", "-c", f"echo x > {name}"])
+        self.assertFalse(result.ok)
+
     def test_no_network_when_isolated(self):
         if "network: isolated" not in self.sandbox.describe():
             self.skipTest("no network isolation on this host")
