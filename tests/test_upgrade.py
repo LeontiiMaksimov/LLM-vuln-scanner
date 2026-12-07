@@ -1134,6 +1134,45 @@ class TestPrioritisation(unittest.TestCase):
             "SELECT function_ids FROM function_groups WHERE group_type = 'taint_path'")]
         self.assertEqual(groups, [[1, 2, 3, 4]])
         self.assertEqual(stats["taint_path_subsumed"], 1)
+        # The dropped group's sink is still pointed out to the model.
+        from scanner.prompts.user_prompts import build_grouped_prompt
+        meta = json.loads(db.execute(
+            "SELECT metadata FROM function_groups").fetchone()[0])
+        self.assertIn(3, meta["inner_sink_ids"])
+        prompt = build_grouped_prompt("taint_path", [
+            {"id": i, "name": n, "body": ""} for i, n in
+            ((1, "recv_loop"), (2, "decode"), (3, "copy_a"), (4, "copy_b"))], meta)
+        self.assertRegex(prompt, r"`copy_a`[^\n]* also perform dangerous operations")
+
+    def test_one_source_with_many_sinks_does_not_crowd_out_the_others(self):
+        import networkx as nx
+        from scanner.callgraph import form_function_groups
+        db = make_db()
+        db.execute("INSERT INTO files (id, path, language, content_hash) "
+                   "VALUES (1, 'a.c', 'c', 'h')")
+        G = nx.DiGraph()
+
+        def fn(fid, name, body, priority):
+            db.execute("INSERT INTO functions (id, file_id, name, body, start_line, "
+                       "end_line, token_count, priority) VALUES (?, 1, ?, ?, 1, 2, 10, ?)",
+                       (fid, name, body, priority))
+            G.add_node(fid, language="c")
+
+        # main() reads argv and reaches 30 sinks; a network handler with
+        # a slightly lower priority reaches one.
+        fn(1, "main", "fgets(b, n, stdin);", 90)
+        for k in range(30):
+            fn(10 + k, f"sink{k}", "strcpy(x, y);", 40)
+            G.add_edge(1, 10 + k, confidence=1.0)
+        fn(2, "on_packet", "recv(s, b, n, 0);", 85)
+        fn(3, "parse_packet", "memcpy(d, b, n);", 85)
+        G.add_edge(2, 3, confidence=1.0)
+        form_function_groups(G, db, 14000)
+        ranked = [json.loads(r[0]) for r in db.execute(
+            "SELECT function_ids FROM function_groups ORDER BY risk_score DESC")]
+        self.assertEqual(len(ranked), 31, "nothing is dropped")
+        self.assertLess(ranked.index([2, 3]), 5,
+                        "the other source's chain is not queued behind all of main's")
 
 
 class TestContextBuilder(unittest.TestCase):

@@ -234,7 +234,11 @@ Three ideas are kept from the original design:
   chains), so high-risk call chains are also analysed as a group: the
   shortest call path from each input source to each dangerous sink
   within five calls, except a path that lies inside a longer one from
-  the same source (the longer group already shows all of it).
+  the same source (the longer group already shows all of it, and its
+  prompt names every sink on the way, not only the last). Each further
+  group from the same source ranks 3% lower than the one before, so
+  one `main()` that reaches 200 sinks does not queue its chains ahead
+  of every other source's best one; no group is dropped for this.
 - **Several specialised lenses beat one general prompt.** Asked for
   "all vulnerabilities", a model tends to report the most obvious
   pattern and stop.

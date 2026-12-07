@@ -349,6 +349,15 @@ def build_grouped_prompt(
             "intermediate functions to the last function (sink). Identify "
             "where validation is missing or insufficient."
         )
+        inner = set(metadata.get('inner_sink_ids') or ())
+        inner_names = [f"`{f['name']}`" for f in functions if f.get('id') in inner]
+        if inner_names:
+            parts.append(
+                "The last function is not the only sink: "
+                + ", ".join(inner_names)
+                + " also perform dangerous operations on the way. Check the "
+                "data reaching each of them, not only the last."
+            )
     elif group_type == 'mutual_recursion':
         parts.append(
             "\nThese functions form a STRONGLY CONNECTED COMPONENT - they "

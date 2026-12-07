@@ -734,6 +734,11 @@ def _recent_cutoff(dates: list[Optional[str]], recent_days: int) -> Optional[str
 
 # ─── Function grouping ───────────────────────────────────────
 
+# Each further taint-path group from the same source ranks this much
+# lower (0.97**23 is about one half).
+TAINT_GROUP_RANK_DECAY = 0.97
+
+
 def form_function_groups(
     G: nx.DiGraph,
     db: sqlite3.Connection,
@@ -828,11 +833,30 @@ def form_function_groups(
         # (on openssh-portable, 31% of all taint-path groups).
         subsumed = {
             node for path, _ in candidates.values() for node in path[1:-1]}
+        kept = []
         for sink, (path, total_tokens) in candidates.items():
             if sink in subsumed:
                 stats['taint_path_subsumed'] += 1
                 continue
-
+            kept.append((sink, path, total_tokens))
+        # One source can reach hundreds of sinks (each program's main()
+        # in openssh-portable: 200+ groups apiece, all scored with the
+        # source's own high priority). Ranked by the maximum over the
+        # path alone, they would fill the head of the queue ahead of
+        # every other source's best chain. Order a source's groups by
+        # what lies beyond the source and let each further one lose a
+        # little rank, so the sources' best chains interleave. Nothing
+        # is dropped; only the order a time budget cuts changes.
+        kept.sort(key=lambda k: (
+            -max(priorities.get(fid, 0.0) for fid in k[1][1:]), len(k[1]), k[0]))
+        for rank, (sink, path, total_tokens) in enumerate(kept):
+            # Sinks inside the path (whose own groups were subsumed)
+            # are named, so the prompt does not steer the model to the
+            # last function alone.
+            meta = {'source_id': source, 'sink_id': sink}
+            inner_sinks = [fid for fid in path[:-1] if fid in sinks]
+            if inner_sinks:
+                meta['inner_sink_ids'] = inner_sinks
             cursor.execute(
                 """
                 INSERT INTO function_groups
@@ -843,8 +867,9 @@ def form_function_groups(
                 (
                     json.dumps(path),
                     total_tokens,
-                    json.dumps({'source_id': source, 'sink_id': sink}),
-                    max(priorities.get(fid, 0.0) for fid in path),
+                    json.dumps(meta),
+                    max(priorities.get(fid, 0.0) for fid in path)
+                    * TAINT_GROUP_RANK_DECAY ** rank,
                 )
             )
             grouped_funcs.update(path)
