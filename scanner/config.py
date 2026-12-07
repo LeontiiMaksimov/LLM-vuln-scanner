@@ -467,7 +467,8 @@ class FuzzSandboxConfig:
     run_as_user: str = "nobody"
     # Per-fuzzer memory cap (libFuzzer -rss_limit_mb / -malloc_limit_mb).
     memory_limit_mb: int = 4096
-    # Address-space cap for compiler and build processes.
+    # Address-space cap for compiler processes (not for recipe
+    # setup_commands, which run sanitizer-instrumented programs).
     build_memory_limit_mb: int = 16384
     max_file_size_mb: int = 2048
     max_processes: int = 1024

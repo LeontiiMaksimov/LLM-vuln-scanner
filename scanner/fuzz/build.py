@@ -28,6 +28,14 @@ RECIPE - you supply the project build
     objects behind. Every harness is then compiled alone and linked
     against `link_args`.
 
+    Most real projects link each fuzzer differently (extra objects,
+    helper files, -Wl,--wrap), which one `link_args` cannot express. So,
+    as in OSS-Fuzz, the commands may also build the fuzzers themselves
+    and put them in $OUT: a repository harness `fuzz/foo_fuzz.cc` then
+    uses the executable `$OUT/foo_fuzz` as it is (with
+    `$OUT/foo_fuzz_seed_corpus.zip` and `$OUT/foo_fuzz.dict` when
+    present), and is compiled by the scanner only when there is none.
+
 Either way the build is written to <work_dir>/build.sh first and that
 script is what runs - so the exact, re-runnable build of every fuzz
 target is on disk next to it, and is what a crash report points to.
@@ -102,6 +110,9 @@ class Builder:
         self._header_index: Optional[dict[str, list[str]]] = None
         self._prepared = False
         self.prepare_error = ""
+        # Recipe mode: where setup commands may leave finished fuzzers
+        # ($OUT, OSS-Fuzz style). Set by prepare().
+        self.out_dir = ""
 
     # ── Flags ────────────────────────────────────────────────
 
@@ -177,6 +188,7 @@ class Builder:
         ).hexdigest()
 
         self.source_root = tree
+        self.out_dir = os.path.join(scratch_dir, "out")
         if os.path.isfile(stamp) and _read(stamp).strip() == fingerprint \
                 and os.path.isdir(tree):
             logger.info("Fuzz build recipe already applied (%s)", tree)
@@ -187,6 +199,10 @@ class Builder:
             logger.info("Fuzz build: copying repository to %s", tree)
             await asyncio.to_thread(_copy_tree, self.repo_root, tree)
             await asyncio.to_thread(self.sandbox.give, tree)
+        # Fuzzers from an earlier version of the recipe must not be
+        # mistaken for this one's.
+        shutil.rmtree(self.out_dir, ignore_errors=True)
+        self.sandbox.make_writable_dir(self.out_dir)
 
         env = self._recipe_environment()
         for command in self.cfg.setup_commands:
@@ -194,9 +210,15 @@ class Builder:
             result = await self.sandbox.run(
                 ["bash", "-c", command],
                 cwd=tree,
-                rw_paths=(tree,),
+                rw_paths=(tree, self.out_dir),
                 timeout=self.cfg.setup_timeout_seconds,
-                address_space_mb=self.config.sandbox.build_memory_limit_mb,
+                # No address-space cap: the commands are compiled with
+                # the sanitizer flags, and the programs a build runs
+                # (every ./configure test, code generators) then reserve
+                # terabytes of shadow address space at startup. Under
+                # the cap every autoconf project failed with "cannot run
+                # C compiled programs". The timeout and process limit
+                # still apply.
                 env=env,
             )
             if not result.ok:
@@ -221,7 +243,95 @@ class Builder:
             "FUZZ_CFLAGS": cflags, "FUZZ_CXXFLAGS": cxxflags,
             "LIB_FUZZING_ENGINE": "-fsanitize=fuzzer",
             "SRC": self.source_root,
+            "OUT": self.out_dir,
+            # Programs the build runs are sanitizer-instrumented too.
+            # LeakSanitizer must be off for them: a ./configure test
+            # program that leaks would "fail" and turn a feature off, and
+            # one that lowers RLIMIT_NOFILE to 0 (openssh-portable's
+            # select/poll check) hangs forever in LeakSanitizer at exit.
+            "ASAN_OPTIONS": "detect_leaks=0",
         }
+
+    # ── Recipe mode: fuzzers the recipe built itself ($OUT) ──
+
+    def prebuilt_fuzzer(self, harness_path: str) -> Optional[str]:
+        """
+        `$OUT/<harness stem>` if the recipe left an executable there for
+        this repository harness, else None. Only harnesses in the
+        repository (or its build copy) qualify: a model-written harness
+        is always compiled.
+        """
+        if self.cfg.mode != "recipe" or not self.out_dir:
+            return None
+        real = os.path.realpath(harness_path)
+        if not any(real.startswith(os.path.realpath(root).rstrip(os.sep) + os.sep)
+                   for root in self.target_roots()):
+            return None
+        stem = os.path.splitext(os.path.basename(harness_path))[0]
+        candidate = os.path.join(self.out_dir, stem)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+        return None
+
+    def out_assets(self, harness_path: str) -> tuple[Optional[str], Optional[str]]:
+        """(`$OUT/<stem>_seed_corpus.zip`, `$OUT/<stem>.dict`), each or None."""
+        if not self.out_dir:
+            return None, None
+        stem = os.path.splitext(os.path.basename(harness_path))[0]
+        corpus = os.path.join(self.out_dir, f"{stem}_seed_corpus.zip")
+        dictionary = os.path.join(self.out_dir, f"{stem}.dict")
+        return (corpus if os.path.isfile(corpus) else None,
+                dictionary if os.path.isfile(dictionary) else None)
+
+    def unclaimed_fuzzers(self, harness_paths: list[str]) -> list[str]:
+        """Executables in $OUT that no repository harness is named after."""
+        if not self.out_dir or not os.path.isdir(self.out_dir):
+            return []
+        stems = {os.path.splitext(os.path.basename(p))[0] for p in harness_paths}
+        return sorted(
+            name for name in os.listdir(self.out_dir)
+            if name not in stems and os.path.isfile(os.path.join(self.out_dir, name))
+            and os.access(os.path.join(self.out_dir, name), os.X_OK))
+
+    def _install_prebuilt(self, work_dir: str, harness_path: str,
+                          prebuilt: str) -> BuildResult:
+        """
+        Use a fuzzer the recipe built: link it into the work directory as
+        `fuzzer` and write a build.sh that rebuilds it the same way (runs
+        the recipe in the build tree, then copies $OUT/<stem> back here).
+        """
+        os.makedirs(work_dir, exist_ok=True)
+        binary = os.path.join(work_dir, "fuzzer")
+        try:
+            if os.path.lexists(binary):
+                os.remove(binary)
+            try:
+                os.link(prebuilt, binary)
+            except OSError:
+                shutil.copy2(prebuilt, binary)
+        except OSError as e:
+            return BuildResult(False, output=f"cannot install {prebuilt}: {e}")
+        env = self._recipe_environment()
+        lines = [
+            "#!/bin/sh",
+            "# Generated by gemma4-vuln-scanner. This fuzz target was built by the",
+            "# fuzzing.build recipe (setup_commands), which left it in $OUT. This",
+            "# script reruns the recipe in the build tree and copies the fuzzer",
+            "# next to itself as ./fuzzer.",
+            f"# Sanitizers: {self.sanitizer_list}. Harness: {harness_path}",
+            "set -e",
+            'HERE="$(cd "$(dirname "$0")" && pwd)"',
+        ]
+        lines += [f"export {key}={shlex.quote(value)}" for key, value in env.items()]
+        lines += ['mkdir -p "$OUT"', f"cd {shlex.quote(self.source_root)}"]
+        lines += [f"bash -c {shlex.quote(command)}" for command in self.cfg.setup_commands]
+        lines.append(f'cp "$OUT"/{shlex.quote(os.path.basename(prebuilt))} "$HERE/fuzzer"')
+        script = os.path.join(work_dir, "build.sh")
+        with open(script, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        self.sandbox.give(work_dir)
+        return BuildResult(True, binary, script,
+                           f"using {prebuilt}, built by the recipe")
 
     # ── Building one harness ─────────────────────────────────
 
@@ -242,6 +352,9 @@ class Builder:
         can be resolved from the repository are resolved and the build
         retried.
         """
+        prebuilt = self.prebuilt_fuzzer(harness_path)
+        if prebuilt is not None:
+            return self._install_prebuilt(work_dir, harness_path, prebuilt)
         try:
             with open(harness_path, 'r', encoding='utf-8', errors='replace') as f:
                 harness_text = f.read()

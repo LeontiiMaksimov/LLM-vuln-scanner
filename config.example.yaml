@@ -336,7 +336,8 @@ fuzzing:
     # If the scanner itself runs as root, children drop to this user.
     run_as_user: nobody
     memory_limit_mb: 4096         # per fuzzer process
-    build_memory_limit_mb: 16384  # per compiler process
+    build_memory_limit_mb: 16384  # per compiler process (not for setup_commands:
+                                  # they run sanitizer-built test programs)
     max_file_size_mb: 2048
     max_processes: 1024
 

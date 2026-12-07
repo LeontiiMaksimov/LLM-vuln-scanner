@@ -611,6 +611,49 @@ class TestFuzzingScan(EndToEndCase):
         self.assertIn("undefined reference", console)
         self.assertEqual(self.server.requests, [])
 
+    def test_recipe_can_run_sanitized_programs_and_build_fuzzers_itself(self):
+        """
+        A real project's recipe (openssh-portable's) runs ./configure,
+        whose test programs are built with the sanitizer flags, and
+        builds each fuzzer with its own link line into $OUT, OSS-Fuzz
+        style. The first failed under the build address-space cap; the
+        second had no way in (one link_args for every harness).
+        """
+        recipe = {
+            "mode": "recipe",
+            "setup_commands": [
+                # What every autoconf check does: compile, then run.
+                "printf 'int main(void){return 0;}' > conftest.c && "
+                '$CC $CFLAGS conftest.c -o conftest && ./conftest',
+                # A test program that leaks must still succeed (with
+                # LeakSanitizer on it exited 23 and configure would turn
+                # the feature off).
+                "printf '#include <stdlib.h>\\n#include <stdio.h>\\nchar *p; "
+                "int main(void){p = malloc(9); p[0] = 0; puts(p); p = 0; return 0;}'"
+                " > leak.c && "
+                '$CC $CFLAGS leak.c -o leak && ./leak',
+                'make libvp.a CC="$CC" CFLAGS="$CFLAGS"',
+                '$CC $CFLAGS -Iinclude fuzz/vp_fuzz_message.c libvp.a '
+                '$LIB_FUZZING_ENGINE -o "$OUT/vp_fuzz_message"',
+            ],
+            # Nothing to link against: only the recipe's own fuzzer can work.
+            "link_args": [],
+        }
+        config = self.make_config(fuzzing={"build": recipe})
+        self.require_toolchain(config)
+        self.assertEqual(asyncio.run(scanner_main.run_test_build(config)), 0,
+                         scanner_main.console.file.getvalue()[-3000:])
+        console = scanner_main.console.file.getvalue()
+        self.assertIn("Recipe OK", console)
+        self.assertIn("OK   fuzz/vp_fuzz_message.c", console)
+        work = os.path.join(self.workdir, "fuzz", "build-test", "fuzz_vp_fuzz_message.c")
+        script = Path(work, "build.sh").read_text()
+        self.assertIn("vp_fuzz_message", script)
+        self.assertIn('"$OUT"', script)
+        result = subprocess.run([os.path.join(work, "fuzzer"), "-runs=10"],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
     def test_recipe_build_links_harnesses_against_the_projects_own_build(self):
         """build.mode recipe: `make` in a copy of the repo, then link."""
         self.server.stop()
