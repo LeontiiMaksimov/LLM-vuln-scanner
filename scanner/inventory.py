@@ -27,12 +27,35 @@ PERFORMANCE:
 from __future__ import annotations
 import fnmatch
 import os
+import re
 import hashlib
 import sqlite3
 import subprocess
 from pathlib import Path
 
 from scanner.config import FilteringConfig
+
+# A .h file is C or C++. Parsed with the C grammar, a C++ header turns
+# into nonsense "functions" (a whole `namespace x { ... }` becomes one),
+# and its inline methods are lost; so look at what it contains.
+_CPP_HEADER_MARKERS = re.compile(
+    rb'^\s*(?:namespace\s+\w+\s*\{|namespace\s*\{|template\s*<|class\s+\w+[^;]*$|'
+    rb'(?:public|private|protected)\s*:|using\s+namespace\b|#include\s*<(?:string|vector|memory|map|iostream)>)'
+    rb'|\bstd::',
+    re.MULTILINE)
+
+
+def header_language(path: str, c_allowed: bool = True) -> str:
+    """'cpp' for a .h file with C++ constructs in it, else 'c'."""
+    try:
+        with open(path, 'rb') as f:
+            text = f.read(256 * 1024)
+    except OSError:
+        return 'c' if c_allowed else 'cpp'
+    if _CPP_HEADER_MARKERS.search(text) or not c_allowed:
+        return 'cpp'
+    return 'c'
+
 
 # ─── Language detection by file extension ────────────────────
 # This is the canonical mapping. Add new languages here when adding
@@ -276,6 +299,9 @@ def run_inventory(
         for filename in filenames:
             ext = Path(filename).suffix.lower()
             language = LANG_MAP.get(ext)
+            if ext == '.h' and 'cpp' in languages_set:
+                # Decided by content in the second pass.
+                language = 'c' if 'c' in languages_set else 'cpp'
             if language is None or language not in languages_set:
                 continue
 
@@ -308,6 +334,9 @@ def run_inventory(
                 head = f.read(2048)
         except OSError:
             continue
+
+        if rel_path.lower().endswith('.h') and 'cpp' in languages_set:
+            language = header_language(full_path, 'c' in languages_set)
 
         loc = count_lines(full_path)
         content_hash = hash_file(full_path)

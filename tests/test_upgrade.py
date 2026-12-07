@@ -623,6 +623,32 @@ class TestInventoryAndExtraction(unittest.TestCase):
         languages = TargetConfig(repo_root="/tmp").languages
         self.assertEqual(missing_grammars(languages), [])
 
+    def test_cpp_headers_are_parsed_as_cpp(self):
+        """A C++ .h parsed with the C grammar yields a 'function' per namespace."""
+        from scanner.config import FilteringConfig
+        from scanner.extractor import run_extraction
+        from scanner.inventory import run_inventory
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo, True)
+        with open(os.path.join(repo, "a.h"), "w") as f:
+            f.write("namespace ns {\nclass Buf {\n public:\n"
+                    "  int get(int i) const { if (i < 0) return -1; return data[i] + i * 2; }\n"
+                    "  int data[4];\n};\n}\n")
+        with open(os.path.join(repo, "b.h"), "w") as f:
+            f.write("struct s { int x; };\nint add(int a, int b);\n")
+        db = make_db()
+        run_inventory(repo, db, FilteringConfig(), ["c", "cpp"])
+        languages = dict(db.execute("SELECT path, language FROM files"))
+        self.assertEqual(languages, {"a.h": "cpp", "b.h": "c"})
+        run_extraction(repo, db, parallel=1)
+        names = {r[0] for r in db.execute("SELECT name FROM functions")}
+        self.assertNotIn("<anonymous>", names)
+        self.assertTrue(any("get" in n for n in names), names)
+        # A C++-only scan keeps its headers.
+        db = make_db()
+        run_inventory(repo, db, FilteringConfig(), ["cpp"])
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM files").fetchone()[0], 2)
+
     def test_fixture_functions_are_extracted(self):
         db = make_db()
         load_fixture_db(db)
