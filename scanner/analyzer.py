@@ -57,7 +57,7 @@ from scanner.db import CheckpointTracker
 from scanner.evidence import (
     SEVERITY_RANK, cwe_family, parse_line_range, quote_in_code,
 )
-from scanner.llm_client import LLMRouter, call_failed
+from scanner.llm_client import LLMRouter, LLMUnavailableError, call_failed
 from scanner.prompts.system_prompts import (
     get_lens_prompt, GROUPED, ARCHITECTURE, VARIANT, ANALYSIS_SYSTEM,
 )
@@ -387,12 +387,32 @@ class AnalysisEngine:
             if item is None:
                 return
             kind, item_id = item
-            if kind == 'function':
-                await self._analyze_function(item_id)
-            elif kind == 'group':
-                await self._analyze_group(item_id)
-            else:
-                await self._analyze_variants(item_id)
+            try:
+                if kind == 'function':
+                    await self._analyze_function(item_id)
+                elif kind == 'group':
+                    await self._analyze_group(item_id)
+                else:
+                    await self._analyze_variants(item_id)
+            except (asyncio.CancelledError, LLMUnavailableError):
+                raise
+            except Exception as e:
+                # One item that trips over something unexpected (a reply
+                # of an odd shape, a row that does not fit an assumption)
+                # must not end a multi-day scan. It is marked 'error' and
+                # retried by --resume.
+                logger.exception("Analysis of %s %s failed", kind, item_id)
+                self.stats['failed_items'] += 1
+                message = f"{type(e).__name__}: {e}"[:500]
+                if kind == 'function':
+                    self.db.execute(
+                        "UPDATE functions SET scan_status='error', error_message=? "
+                        "WHERE id=?", (message, item_id))
+                elif kind == 'group':
+                    self.db.execute(
+                        "UPDATE function_groups SET scan_status='error', error_message=? "
+                        "WHERE id=?", (message, item_id))
+                self.db.commit()
             done = self.stats['functions_analyzed'] + self.stats['groups_analyzed']
             if kind != 'variant' and done % 25 == 0 and done:
                 self.db.commit()
@@ -488,7 +508,7 @@ class AnalysisEngine:
         sampling = self.config.llm.get_sampling("individual")
         findings_so_far: list[dict] = []
         new_ids: list[int] = []
-        failures = 0
+        failed_lenses: list[str] = []
 
         for lens_name in lenses:
             try:
@@ -523,7 +543,7 @@ class AnalysisEngine:
             )
             self.stats['llm_calls'] += 1
             if call_failed(result):
-                failures += 1
+                failed_lenses.append(lens_name)
                 continue
 
             new_ids += store_findings(
@@ -537,10 +557,15 @@ class AnalysisEngine:
                     f_with_lens['lens'] = lens_name
                     findings_so_far.append(f_with_lens)
 
-        if failures == len(lenses):
+        if failed_lenses:
+            # Not 'complete': a lens whose call failed has not looked at
+            # this function, and 'complete' would never be revisited. An
+            # 'error' item is retried on --resume (findings already judged
+            # are kept; rediscoveries merge into them).
             db.execute(
                 "UPDATE functions SET scan_status='error', error_message=? WHERE id=?",
-                ("every LLM call for this function failed", func_id))
+                ("the LLM call failed for lens(es): " + ", ".join(failed_lenses),
+                 func_id))
             self.stats['failed_items'] += 1
         else:
             db.execute(

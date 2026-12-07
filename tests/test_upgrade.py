@@ -782,6 +782,70 @@ class TestContextBuilder(unittest.TestCase):
         self.assertLessEqual(estimate_tokens(ctx.all_text()), 4000)
 
 
+class TestAnalysisFailures(unittest.TestCase):
+    """What the analysis queue records when model calls go wrong."""
+
+    def engine(self, server):
+        from scanner.analyzer import AnalysisEngine
+        from scanner.config import Config, TargetConfig
+        from scanner.llm_client import LLMClient, LLMRouter
+        from scanner.config import DebugConfig
+        db = make_db()
+        G = load_fixture_db(db)
+        config = Config(target=TargetConfig(repo_root=str(FIXTURE)))
+        config.llm = llm_config(server)
+        config.passes.individual_analysis.lenses = ["memory_safety", "input_validation"]
+        config.passes.individual_analysis.lens_gating = False
+        config.analysis.inline_judge = False
+        config.analysis.variant_analysis = False
+        client = LLMClient(config.llm, debug=DebugConfig(dump_failures_only=False))
+        client.backend.resolve_model()
+        engine = AnalysisEngine(db, LLMRouter.single(client), G, config)
+        return db, engine
+
+    def test_a_failed_lens_is_not_recorded_as_a_clean_function(self):
+        from tests.fake_llm import lens_of
+
+        # Lenses run in order; every attempt of the first (memory_safety,
+        # retries and minimal prompt included) gets garbage, the second
+        # gets a clean answer.
+        second_lens_started = []
+
+        def reply(request):
+            if lens_of(request) == "input_validation":
+                second_lens_started.append(True)
+            return '{"findings": []}' if second_lens_started else "not json, ever"
+
+        with FakeLLMServer(reply) as server:
+            db, engine = self.engine(server)
+            fid = function_id(db, "vp_parse_name")
+            with self.assertLogs("scanner.llm_client", level="ERROR"):
+                asyncio.run(engine._analyze_function(fid))
+        status, message = db.execute(
+            "SELECT scan_status, error_message FROM functions WHERE id = ?", (fid,)).fetchone()
+        self.assertEqual(status, "error")
+        self.assertIn("memory_safety", message)
+
+    def test_an_unexpected_error_on_one_item_does_not_end_the_scan(self):
+        with FakeLLMServer(lambda r: '{"findings": []}') as server:
+            db, engine = self.engine(server)
+            engine.load_queue(functions=True, groups=False)
+            total = len(engine._queue)
+            victim = engine._queue[-1][1]          # the first one to be taken
+            original = engine._analyze_function
+
+            async def flaky(func_id):
+                if func_id == victim:
+                    raise KeyError("scripted")
+                return await original(func_id)
+            engine._analyze_function = flaky
+            with self.assertLogs("scanner.analyzer", level="ERROR"):
+                stats = asyncio.run(engine.run())
+        self.assertEqual(stats["functions_analyzed"], total - 1)
+        self.assertEqual(db.execute(
+            "SELECT scan_status FROM functions WHERE id = ?", (victim,)).fetchone()[0], "error")
+
+
 # ═══════════════════════════════════════════════════════════════
 # The judge
 # ═══════════════════════════════════════════════════════════════
