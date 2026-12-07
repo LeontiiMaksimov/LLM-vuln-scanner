@@ -190,19 +190,19 @@ DANGEROUS_APIS: dict[str, list[str]] = {
 
 INPUT_PATTERNS: dict[str, list[str]] = {
     'c': [
-        r'\brecv\b', r'\bread\b', r'\bfgets\b', r'\bgetenv\b',
-        r'\bargv\b', r'\bstdin\b', r'\baccept\b', r'\brecvfrom\b',
+        r'\brecv\b', r'\bread\b', r'\bfgets\b',
+        r'\baccept\b', r'\brecvfrom\b',
         r'\brecvmsg\b', r'\bgetline\b', r'\bsysctl\b',
-        r'\bfread\b', r'\bgetchar\b', r'\bgetc\b',
+        r'\bfread\b', r'\bgetc\b',
         r'\bcopyin\b',  # kernel: copy from userspace
         r'\bfuword\b', r'\bfubyte\b',  # kernel: fetch from user
         r'\bm_pullup\b',  # kernel: network mbuf data access
         r'\bsorecv\b', r'\bsoreceive\b',  # kernel: socket receive
     ],
     'cpp': [
-        r'\bcin\s*>>', r'\bgetline\(',
-        r'std::cin', r'\brecv\b', r'\baccept\b',
-        r'\bread\b', r'\bfgets\b', r'\bgetenv\b', r'\bargv\b',
+        r'\bgetline\(',
+        r'\brecv\b', r'\baccept\b',
+        r'\bread\b', r'\bfgets\b',
         r'\brecvfrom\b', r'\brecvmsg\b',
         # Boost.Asio (i2pd uses this extensively)
         r'async_read', r'async_receive', r'read_some',
@@ -245,6 +245,53 @@ INPUT_PATTERNS: dict[str, list[str]] = {
         r'BufReader', r'\.read\(',
     ],
 }
+
+# Reading fields out of wire data: most protocol and file-format code
+# never calls recv() itself, it takes bytes from a buffer that someone
+# else filled (OpenSSH's sshbuf_get_u32/sshpkt_get_string, i2pd's
+# bufbe16toh, ntohl after a memcpy, GET_32BIT, PEEK_U32). A function
+# that does this is a parser of untrusted input wherever the bytes came
+# from, and scores as an input handler. (Without these, OpenSSH's
+# pre-authentication KEXINIT parser ranked 1757th of 4215 functions.)
+WIRE_READ_PATTERNS = [
+    r'\b\w+_get_(?:u8|u16|u32|u64|u_?int\d*|int\d+|s?char|bignum\w*|'
+    r'c?string\w*|stringb|ptr|ec|u24)\b',
+    r'\b(?:buf)?(?:be|le)(?:16|24|32|64)toh\b', r'\bntoh(?:s|l|ll)\b',
+    r'\b(?:PEEK|GET|peek|get|read|READ|load|LOAD)_?(?:U|UINT|u|uint|BE|LE|be|le)'
+    r'(?:8|16|24|32|64)\w*\b',
+    r'\bGET_\d+BIT\w*\b', r'\bmtod\b', r'\bm_copydata\b',
+]
+INPUT_PATTERNS['c'] += WIRE_READ_PATTERNS
+INPUT_PATTERNS['cpp'] += WIRE_READ_PATTERNS
+
+# Input from the invoking user or environment: argv, environment,
+# terminal. Attacker-controlled only across a privilege boundary
+# (setuid programs, environment passed by a daemon), so it counts for
+# less than network or file input (risk_scoring.local_input); a
+# command-line tool's main() should not outrank a network parser.
+LOCAL_INPUT_PATTERNS: dict[str, list[str]] = {
+    'c': [r'\bargv\b', r'\bgetenv\b', r'\bstdin\b', r'\bgetchar\b'],
+    'cpp': [r'\bargv\b', r'\bgetenv\b', r'\bstdin\b', r'\bgetchar\b',
+            r'\bcin\s*>>', r'std::cin'],
+}
+
+# Comments and string literals are not code: "read the packet" in a
+# comment or "authentication failed" in a log message must not make a
+# function an input handler or crypto code. Only for C and C++, whose
+# patterns here never need to see inside a string.
+_C_COMMENT_OR_STRING = re.compile(
+    r'//[^\n]*|/\*.*?(?:\*/|$)|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+    re.DOTALL)
+
+
+def code_only(body: str, language: str) -> str:
+    """The body with comments removed and string literals emptied
+    (C and C++; other languages are returned unchanged)."""
+    if language not in ('c', 'cpp') or not body:
+        return body or ''
+    return _C_COMMENT_OR_STRING.sub(
+        lambda m: ' ' if m.group(0)[0] == '/' else m.group(0)[0] * 2, body)
+
 
 # Concurrency-related patterns (used for risk scoring boost)
 CONCURRENCY_PATTERNS = [
@@ -620,11 +667,17 @@ def compute_risk_scores(
         if func_id not in meta:
             continue
         name, params, last_modified, body, token_count = meta[func_id]
+        body = code_only(body, lang)
 
-        # Factor: handles untrusted input
+        # Factor: handles untrusted input (network, files, wire data);
+        # input from the invoking user counts for less.
         is_source = _matches_any(body, INPUT_PATTERNS.get(lang, []))
         if is_source:
             score += config.handles_user_input
+        elif _matches_any(body, LOCAL_INPUT_PATTERNS.get(lang, [])):
+            score += config.local_input
+            is_source = True
+        if is_source:
             sources.add(func_id)
 
         # Ordering boosts (do not change the 0-100 risk score).
@@ -793,8 +846,10 @@ def form_function_groups(
             is_source, is_sink = data['input_source'], data['dangerous_sink']
         elif func_id in bodies:
             lang = data.get('language', 'c')
-            is_source = _matches_any(bodies[func_id], INPUT_PATTERNS.get(lang, []))
-            is_sink = _matches_any(bodies[func_id], DANGEROUS_APIS.get(lang, []))
+            body = code_only(bodies[func_id], lang)
+            is_source = _matches_any(body, INPUT_PATTERNS.get(lang, [])) \
+                or _matches_any(body, LOCAL_INPUT_PATTERNS.get(lang, []))
+            is_sink = _matches_any(body, DANGEROUS_APIS.get(lang, []))
         else:
             continue
         if is_source:

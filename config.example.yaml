@@ -344,7 +344,8 @@ fuzzing:
 # Points added to a function's priority for each trait; higher-priority
 # functions are analysed (and fuzzed) first. --dry-run shows the result.
 risk_scoring:
-  handles_user_input: 25
+  handles_user_input: 25     # network, files, fields read out of wire data
+  local_input: 10            # only argv / environment / terminal input
   dangerous_apis: 20
   network_io: 15
   auth_crypto: 15

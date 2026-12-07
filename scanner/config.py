@@ -301,6 +301,7 @@ class PassesConfig:
 @dataclass
 class RiskScoringConfig:
     handles_user_input: int = 25
+    local_input: int = 10            # argv, environment, terminal only
     dangerous_apis: int = 20
     network_io: int = 15
     auth_crypto: int = 15
