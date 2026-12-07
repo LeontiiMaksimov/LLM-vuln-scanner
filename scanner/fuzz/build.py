@@ -80,6 +80,8 @@ _MULTIPLE_DEFINITION = re.compile(r"multiple definition of [`']([^'`\n]+)'")
 _MISSING_HEADER = re.compile(
     r"fatal error: '([^']+)' file not found")
 _HEADER_EXTENSIONS = ('.h', '.hpp', '.hh', '.hxx', '.inc', '.def')
+# build.sh's own message for a project object whose compile failed.
+_NOT_BUILT = re.compile(r"error: (\S+) was not built")
 
 
 @dataclass
@@ -114,6 +116,8 @@ class Builder:
         self._header_index: Optional[dict[str, list[str]]] = None
         self._source_texts: Optional[dict[str, str]] = None
         self._newest_header: Optional[int] = None
+        # build.sh object path -> root-relative source, for _NOT_BUILT.
+        self._object_sources: dict[str, str] = {}
         self._prepared = False
         self.prepare_error = ""
         # Recipe mode: where setup commands may leave finished fuzzers
@@ -421,6 +425,15 @@ class Builder:
                     continue
                 break
             progressed = False
+            # A file the closure added that does not compile here
+            # (i2pd's Win32/Win32Service.cpp needs windows.h): take it out
+            # and let the symbol resolve to another definition.
+            for obj in _NOT_BUILT.findall(result.output):
+                source = self._object_sources.get(obj)
+                if source in compile_list[initial:]:
+                    compile_list.remove(source)
+                    excluded.add(source)
+                    progressed = True
             for header in _MISSING_HEADER.findall(result.output):
                 directory = self._dir_for_header(header)
                 if directory is not None and directory not in include_dirs:
@@ -566,6 +579,7 @@ class Builder:
                 # time: C++ projects otherwise outran the build timeout.
                 lines.append(f"test -f {shlex.quote(obj)} || {line} &")
                 project_objects.append(obj)
+                self._object_sources[obj] = os.path.relpath(path, root)
                 jobs += 1
                 if jobs % PARALLEL_COMPILES == 0:
                     lines.append("wait")

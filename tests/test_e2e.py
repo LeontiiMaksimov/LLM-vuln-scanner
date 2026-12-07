@@ -748,6 +748,34 @@ class TestFuzzingScan(EndToEndCase):
         self.assertIn("wait", script)
         self.assertIn(cache, script)
 
+    def test_auto_mode_closure_drops_an_added_file_that_does_not_compile(self):
+        """i2pd: a symbol also defined in Win32/Win32Service.cpp, which
+        needs windows.h. The closure takes that file out again and uses
+        the other definition."""
+        shutil.rmtree(self.repo)
+        files = {
+            "fuzz/pick_fuzz.c": (
+                "#include <stdint.h>\n#include <stddef.h>\nint pick(int);\n"
+                "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)\n"
+                "{ return pick((int)n) == 3; }\n"),
+            # Nearer to the harness, so tried first.
+            "fuzz/win/pick_win.c": "#include <windows.h>\nint pick(int x) { return x; }\n",
+            "src/pick.c": "int pick(int x) { return x + 1; }\n",
+        }
+        for name, text in files.items():
+            path = os.path.join(self.repo, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        for root, dirs, names_ in os.walk(self.repo):
+            os.chmod(root, 0o755)
+        config = self.make_config(fuzzing={"build": {"mode": "auto"}})
+        self.require_toolchain(config)
+        code = asyncio.run(scanner_main.run_test_build(config))
+        console = scanner_main.console.file.getvalue()
+        self.assertEqual(code, 0, console[-3000:])
+        self.assertIn("OK   fuzz/pick_fuzz.c", console)
+
     def test_auto_mode_closure_survives_rounds_that_time_out(self):
         """
         A closure round that compiles more than fits in the build timeout
