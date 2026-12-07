@@ -101,8 +101,11 @@ FUZZABLE_FAMILIES = (
     "uninitialized", "type-confusion",
 )
 
-# At most this many new crash inputs are examined per slice; a saturated
-# target can write hundreds, all the same bug.
+# At most this many new crash inputs are examined per slice. libFuzzer
+# stops a slice after runner.CRASH_SATURATION crashes, but timeouts and
+# OOMs do not stop it, and each of those takes a full input timeout to
+# re-run. Crash inputs are examined before them, so what the cap drops
+# is the class that is not reported by default.
 MAX_ARTIFACTS_PER_SLICE = 40
 
 # A stack that did not reproduce reliably is examined again when it
@@ -145,8 +148,12 @@ class FuzzLane:
 
         self._workers: list[asyncio.Task] = []
         self._running: set[int] = set()
-        self._preparing = 0
-        self._max_preparing = max(1, min(2, self.cfg.effective_workers))
+        # Builds of model-written harnesses in progress. They are capped
+        # because each holds model calls (harness writing, compile fixes)
+        # that compete with the LLM lane; a project harness needs no
+        # model and builds whenever a worker is free.
+        self._model_builds: set[int] = set()
+        self._max_model_builds = max(1, min(2, self.cfg.effective_workers))
         self._seed_jobs: dict[int, list[int]] = {}      # target id -> finding ids
         # Built targets with crash inputs on disk that were never
         # processed (an interrupted scan, a processing error): each gets
@@ -357,9 +364,6 @@ class FuzzLane:
         function_id, cwe, name, priority, language, path = row
         if language not in ("c", "cpp") or cwe_family(cwe) not in FUZZABLE_FAMILIES:
             return False
-        if path.lower().endswith(('.h', '.hpp', '.hh', '.hxx')) and language == 'c':
-            pass   # inline functions in headers are still drivable
-
         self.stats["hypotheses_received"] += 1
         target = self.db.execute(
             "SELECT id, status, hypothesis_ids FROM fuzz_targets "
@@ -432,17 +436,21 @@ class FuzzLane:
                 # Not built and never going to be: nothing can run them.
                 self._artifact_jobs.discard(target_id)
 
-        # 2. Build something, if a build slot is free.
-        if self._preparing < self._max_preparing and not past_deadline:
+        # 2. Build something (a model-written harness only if one of its
+        #    build slots is free).
+        if not past_deadline:
+            model_slot_free = len(self._model_builds) < self._max_model_builds
             for target_id, kind in self.db.execute(
                 "SELECT id, kind FROM fuzz_targets WHERE status = 'pending' "
                 "ORDER BY priority DESC, id"
             ).fetchall():
                 if target_id in self._running:
                     continue
-                if kind != "existing" and (self.llm is None or self._llm_down):
+                model_build = kind != "existing"
+                if model_build and (self.llm is None or self._llm_down
+                                    or not model_slot_free):
                     continue
-                return self._take("prepare", target_id, peek)
+                return self._take("prepare", target_id, peek, model_build)
 
         # 3. Fuzz: never-run targets first, then by priority, then the
         #    one that has had the least time.
@@ -458,11 +466,12 @@ class FuzzLane:
                 return self._take("fuzz", target_id, peek)
         return None
 
-    def _take(self, kind: str, target_id: int, peek: bool) -> tuple[str, int]:
+    def _take(self, kind: str, target_id: int, peek: bool,
+              model_build: bool = False) -> tuple[str, int]:
         if not peek:
             self._running.add(target_id)
-            if kind == "prepare":
-                self._preparing += 1
+            if model_build:
+                self._model_builds.add(target_id)
         return kind, target_id
 
     def _nothing_left(self) -> bool:
@@ -515,8 +524,7 @@ class FuzzLane:
                         error_message=f"{type(e).__name__}: {e}"[:500])
             finally:
                 self._running.discard(target_id)
-                if kind == "prepare":
-                    self._preparing -= 1
+                self._model_builds.discard(target_id)
                 self.db.commit()
                 self._wake.set()
 
@@ -1067,8 +1075,10 @@ class FuzzLane:
         """
         roots = self.builder.target_roots()
         harness_file = self._harness_file(target)
-        # Smallest inputs first: they minimise best and read best.
-        ordered = sorted(artifacts, key=lambda p: (os.path.getsize(p), p))
+        # Crashes before timeouts/OOMs/leaks; smallest inputs first: they
+        # minimise best and read best.
+        ordered = sorted(artifacts, key=lambda p: (
+            not os.path.basename(p).startswith("crash-"), os.path.getsize(p), p))
         chosen: dict[str, str] = {}
         for index, artifact in enumerate(ordered):
             if self._stop:
@@ -1209,11 +1219,16 @@ class FuzzLane:
         # ── Reproduce ────────────────────────────────────────
         runs = max(1, self.cfg.repro_runs)
         reports: list[SanitizerReport] = []
-        for _ in range(runs):
+        for attempt in range(1, runs + 1):
             _, report = await self.runner.run_input(work_dir, input_path)
             if report.crashed:
                 classify_frames(report, roots, [harness_file])
                 reports.append(report)
+            if reports and self._not_reported(reports[0].bug_type):
+                # Recorded as 'ignored' below whatever the re-runs show;
+                # a hang costs a whole input timeout per re-run.
+                runs = attempt
+                break
         if not reports:
             self.stats["crashes_flaky"] += 1
             logger.info("[fuzz] %s: crash input did not reproduce (0/%d) - dropped",
@@ -1302,8 +1317,7 @@ class FuzzLane:
             logger.info("[fuzz] %s: %s reproduced only %d/%d times - not reported",
                         target["name"], report.bug_type, len(reports), runs)
             return crash_id
-        if (report.bug_type in RESOURCE_BUG_TYPES and not self.cfg.report_timeouts_and_ooms) \
-                or (report.bug_type == "memory-leak" and not self.cfg.detect_leaks):
+        if self._not_reported(report.bug_type):
             self._close_crash(crash_id, "ignored")
             self.stats["crashes_ignored"] += 1
             return crash_id
@@ -1361,6 +1375,11 @@ class FuzzLane:
                 except Exception:
                     logger.debug("on_confirmed callback failed", exc_info=True)
         return crash_id
+
+    def _not_reported(self, bug_type: str) -> bool:
+        """Bug classes recorded as 'ignored' under the current config."""
+        return (bug_type in RESOURCE_BUG_TYPES and not self.cfg.report_timeouts_and_ooms) \
+            or (bug_type == "memory-leak" and not self.cfg.detect_leaks)
 
     def _close_crash(self, crash_id: int, status: str,
                      finding_id: Optional[int] = None) -> None:

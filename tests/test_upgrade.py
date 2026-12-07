@@ -1705,6 +1705,32 @@ class TestCrashDeduplication(unittest.TestCase):
         self.assertEqual(self.crashes(), [])
         self.assertEqual(len(self.lane._pending_artifacts(work)), 1)
 
+    def test_a_class_that_is_not_reported_is_run_once(self):
+        target_id, _ = next(iter(self.inputs.items()))
+        from scanner.fuzz.sanitizer import parse_report
+        calls = []
+
+        async def hang(work_dir, input_path):
+            calls.append(input_path)
+            return None, parse_report(
+                "==1== ERROR: libFuzzer: timeout after 10 seconds\n"
+                "SUMMARY: libFuzzer: timeout\n", 1)
+        self.lane.runner.run_input = hang
+        self.assertIsNotNone(self.process(target_id))
+        self.assertEqual(self.crashes()[0][0], "ignored")
+        self.assertEqual(len(calls), 1)
+
+    def test_project_harnesses_build_without_waiting_for_model_build_slots(self):
+        self.db.execute("DELETE FROM fuzz_targets")
+        for index in range(4):
+            self.db.execute(
+                "INSERT INTO fuzz_targets (kind, name, language, status) "
+                "VALUES ('existing', ?, 'c', 'pending')", (f"repo_{index}",))
+        self.lane._ready.set()
+        picked = [self.lane._pick() for _ in range(5)]
+        self.assertEqual([job[0] for job in picked[:4]], ["prepare"] * 4)
+        self.assertIsNone(picked[4])
+
     def test_leaks_and_hangs_never_reach_the_top_tier(self):
         target_id, _ = next(iter(self.inputs.items()))
         from scanner.fuzz.sanitizer import parse_report

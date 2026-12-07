@@ -123,7 +123,9 @@ Fuzzing time is handed out in slices (`slice_seconds`) from a pool of
 
 A free worker takes, in this order: trigger inputs for a hypothesis on
 an already built target (seconds of work that can confirm a finding
-outright); a build, highest priority first; a fuzzing slice, for targets
+outright); a build, highest priority first (at most two model-written
+harnesses at a time, since those hold model calls; project harnesses
+need none); a fuzzing slice, for targets
 that have never run first, then by priority, then for whichever has had
 the least time. This is a deliberately simple policy: the aim is that
 every target gets a real chance and that cores are not spent on targets
