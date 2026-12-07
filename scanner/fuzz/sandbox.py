@@ -31,6 +31,7 @@ WHAT THIS IS NOT
 
 from __future__ import annotations
 import asyncio
+import atexit
 import logging
 import os
 import pwd
@@ -49,6 +50,24 @@ from scanner.config import FuzzSandboxConfig
 logger = logging.getLogger(__name__)
 
 TRAMPOLINE = str(Path(__file__).with_name("_trampoline.py"))
+
+# Process groups started by Sandbox.run and not yet reaped. Normally a
+# group is killed by the coroutine that started it (on timeout or
+# cancellation); this registry is the backstop for exits that never
+# reach that code (a second Ctrl-C, an exception during shutdown):
+# without bubblewrap's --die-with-parent nothing else would stop a
+# fuzzer from outliving the scanner.
+_LIVE_GROUPS: set[int] = set()
+
+
+def kill_all_children() -> None:
+    """SIGKILL every process group the sandbox started that is still live."""
+    for pid in list(_LIVE_GROUPS):
+        _kill_group(pid)
+    _LIVE_GROUPS.clear()
+
+
+atexit.register(kill_all_children)
 
 # Captured output is bounded: a chatty fuzzer must not exhaust memory.
 _HEAD_BYTES = 64 * 1024
@@ -288,7 +307,18 @@ class Sandbox:
             )
         except OSError as e:
             return RunResult(126, f"cannot start {command[0]}: {e}", False, 0.0)
+        _LIVE_GROUPS.add(proc.pid)
+        try:
+            return await self._collect(proc, timeout, on_line, started)
+        finally:
+            # Also after a normal exit: whatever the leader left running in
+            # its group (a backgrounded build step, a fuzz child) goes too.
+            _kill_group(proc.pid)
+            _LIVE_GROUPS.discard(proc.pid)
 
+    async def _collect(self, proc, timeout: float,
+                       on_line: Optional[Callable[[str], Optional[bool]]],
+                       started: float) -> RunResult:
         head = bytearray()
         tail = bytearray()
         dropped = 0

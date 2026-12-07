@@ -600,6 +600,85 @@ class TestFuzzingScan(EndToEndCase):
         self.assertRegex(result.stdout + result.stderr,
                          "AddressSanitizer|UndefinedBehaviorSanitizer|runtime error")
 
+    def test_sigterm_stops_the_scan_and_every_fuzzer_promptly(self):
+        """
+        systemd stop (SIGTERM) in the middle of Phase B, with a fuzzer
+        running and a model request in flight: the scanner must exit with
+        130 without waiting for the request to time out, and leave no
+        sandboxed process behind.
+        """
+        import signal
+        import threading
+        import time
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        script = self.script
+
+        def slow_analysis(request):
+            if call_kind(request) == "analysis":
+                release.wait(120)          # a model that takes its time
+            return script(request)
+
+        self.server.stop()
+        self.server = FakeLLMServer(slow_analysis, context_window=32768).start()
+        config_path = os.path.join(self.base, "config.yaml")
+        self.require_toolchain(self.make_config(fuzzing={"enabled": True}))
+        self.make_config(fuzzing={
+            "enabled": True, "generate_harnesses": False, "hypotheses": False,
+            "slice_seconds": 120, "plateau_seconds": 0,
+            "max_seconds_per_target": 600})
+        scratch = os.path.join(self.workdir, "fuzz")
+
+        def sandboxed_processes() -> list[str]:
+            found = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        cmdline = f.read().replace(b"\0", b" ").decode(errors="replace")
+                    cwd = os.readlink(f"/proc/{pid}/cwd")
+                except OSError:
+                    continue
+                if (scratch in cmdline or cwd.startswith(scratch)) \
+                        and "scanner.main" not in cmdline:
+                    found.append(f"{pid}: {cmdline[:200]}")
+            return found
+
+        with open(os.path.join(self.base, "subprocess.log"), "wb") as log:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "scanner.main", "--config", config_path,
+                 "--workdir", self.workdir],
+                cwd=str(PROJECT_ROOT), stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline and proc.poll() is None:
+                if any("-fork=1" in p for p in sandboxed_processes()):
+                    break
+                time.sleep(0.5)
+            self.assertIsNone(proc.poll(), "the scan ended before the test could stop it")
+            self.assertTrue(any("-fork=1" in p for p in sandboxed_processes()),
+                            "no fuzzer started within two minutes")
+            sent = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            code = proc.wait(timeout=60)
+            elapsed = time.monotonic() - sent
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(code, 130)
+        # The model request is still "running" on the server: the exit
+        # must not have waited for it.
+        self.assertLess(elapsed, 30)
+        time.sleep(1)
+        self.assertEqual(sandboxed_processes(), [])
+        # The interrupted run is recorded and resumable.
+        self.assertEqual(self.db().execute(
+            "SELECT status FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()[0],
+            "aborted")
+
     def test_failing_build_recipe_is_an_error_in_fuzz_only_mode(self):
         self.server.stop()
         recipe = dict(self.RECIPE, setup_commands=["echo configure: error: no libfoo; exit 3"])

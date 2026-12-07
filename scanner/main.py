@@ -76,6 +76,7 @@ from scanner.analyzer import run_analysis, run_pass_6
 from scanner.verifier import run_pass_7
 from scanner.reporter import run_pass_8, write_reports
 from scanner.fuzz import toolchain
+from scanner.fuzz.sandbox import kill_all_children
 from scanner.fuzz.lane import FuzzLane
 from scanner.fuzz.toolchain import FuzzCapabilities
 
@@ -944,7 +945,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # SIGINT and SIGTERM (systemd stop) cancel the scan task; run_scan
     # then stops the fuzzers, writes an interim report and returns 130.
+    # A second signal skips the orderly shutdown: every sandboxed process
+    # group is killed and the process exits at once.
     loop = asyncio.new_event_loop()
+    interrupted = False
+    code = 1
     try:
         task = loop.create_task(run_scan(
             config,
@@ -955,20 +960,57 @@ def main(argv: Optional[list[str]] = None) -> int:
             no_fuzz=args.no_fuzz,
             fuzz_only=args.fuzz_only,
         ))
+
+        def on_signal() -> None:
+            nonlocal interrupted
+            if interrupted:
+                logger.warning("Second interrupt: killing child processes and exiting now.")
+                kill_all_children()
+                logging.shutdown()
+                os._exit(130)
+            interrupted = True
+            task.cancel()
+
         for signum in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.add_signal_handler(signum, task.cancel)
+                loop.add_signal_handler(signum, on_signal)
             except (NotImplementedError, RuntimeError):
                 pass
         try:
-            return loop.run_until_complete(task)
+            code = loop.run_until_complete(task)
         except asyncio.CancelledError:
-            return 130
+            code = 130
+        return code
     finally:
         try:
+            _cancel_remaining_tasks(loop)
             loop.run_until_complete(loop.shutdown_asyncgens())
         finally:
             loop.close()
+            kill_all_children()
+        if interrupted:
+            # Model requests run in worker threads that cannot be
+            # cancelled; a normal interpreter exit would wait for each of
+            # them to time out (llm.request_timeout_seconds) before the
+            # process ends. Everything worth keeping is written by now.
+            logging.shutdown()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(code)
+
+
+def _cancel_remaining_tasks(loop: asyncio.AbstractEventLoop) -> None:
+    """
+    Cancel and wait for tasks the scan left behind (as asyncio.run does):
+    a task destroyed while pending never runs the cleanup that kills its
+    subprocess.
+    """
+    pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+    if not pending:
+        return
+    for t in pending:
+        t.cancel()
+    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
 
 if __name__ == '__main__':
