@@ -478,6 +478,19 @@ class TestLLMClient(unittest.TestCase):
         self.assertIn("int target(void)", trimmed)
         self.assertNotIn("ctx\nctx", trimmed)
 
+    def test_trim_keeps_the_finding_a_judge_is_asked_about(self):
+        from scanner.llm_client import LLMClient
+        from scanner.prompts.user_prompts import build_judge_prompt
+        prompt = build_judge_prompt(
+            finding={"cwe": "CWE-787", "description": "len is never checked"},
+            function_body="int target(void) {\n" + "  x();\n" * 2000 + "}",
+            file_path="a.c", imports="", function_name="target",
+            max_body_chars=100000)
+        trimmed = LLMClient._trim_user_prompt(prompt, 6000)
+        self.assertLessEqual(len(trimmed), 6200)
+        self.assertIn("int target(void)", trimmed)
+        self.assertIn("len is never checked", trimmed)
+
     def test_router_shares_clients_per_endpoint(self):
         from scanner.llm_client import LLMRouter
         from scanner.config import LLMRoleConfig

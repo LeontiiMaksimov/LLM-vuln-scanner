@@ -259,8 +259,10 @@ length, how big the buffer really is.
 The prompt puts stable material first (a constant system prompt, then
 context, then the function) and the lens-specific instructions last, so
 that consecutive lens calls on one function share a long prefix that a
-server with prompt caching can reuse. Whether a given server does reuse
-it has not been measured. Below a 3000-token context budget the original
+server with prompt caching can reuse. The judge's prompt is laid out
+the same way (code first, the finding last), since the findings on one
+function are judged one after another. Whether a given server does
+reuse the prefix has not been measured. Below a 3000-token context budget the original
 compact layout is used.
 
 Group size scales with the window as well (`scale_to_context`).

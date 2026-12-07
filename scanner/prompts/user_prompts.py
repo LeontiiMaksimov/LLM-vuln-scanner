@@ -463,6 +463,11 @@ def build_judge_prompt(
     finding. `max_body_chars` keeps the compact v1 behaviour for small
     context windows; pass a large value when the window allows.
 
+    The code comes first and the finding after it: the code is the same
+    for every finding on a function (they are judged one after another
+    as soon as its lenses finish), so a server with prompt caching
+    prefills it once.
+
     Args:
         finding: the LLM finding to verify (cwe, severity, description, etc.)
         function_body: the function the finding is about (if applicable)
@@ -473,7 +478,24 @@ def build_judge_prompt(
     """
     parts: list[str] = []
 
-    parts.append("## Finding to Verify\n")
+    rendered = render_context(context, language)
+    if rendered:
+        parts.append(rendered + "\n")
+    elif imports:
+        parts.append(f"## File Imports\n```\n{imports[:1000]}\n```\n")
+
+    if file_path:
+        parts.append(f"## Code Context\nFile: `{file_path}`")
+        if function_name:
+            parts.append(f"Function: `{function_name}`")
+
+    if function_body:
+        parts.append(
+            f"\n## Function Body\n```{language}\n"
+            f"{function_body[:max_body_chars]}\n```"
+        )
+
+    parts.append("\n## Finding to Verify\n")
     parts.append(f"**CWE:** {finding.get('cwe', 'N/A')}")
     parts.append(f"**Severity (claimed):** {finding.get('severity', 'N/A')}")
     parts.append(f"**Confidence (claimed):** {finding.get('confidence', 0)}%")
@@ -493,23 +515,6 @@ def build_judge_prompt(
             f"\n**Claimed exploitation:**\n"
             f"{finding['exploitation_scenario']}"
         )
-
-    if file_path:
-        parts.append(f"\n## Code Context\nFile: `{file_path}`")
-        if function_name:
-            parts.append(f"Function: `{function_name}`")
-
-    if function_body:
-        parts.append(
-            f"\n## Function Body\n```{language}\n"
-            f"{function_body[:max_body_chars]}\n```"
-        )
-
-    rendered = render_context(context, language)
-    if rendered:
-        parts.append("\n" + rendered)
-    elif imports:
-        parts.append(f"\n## File Imports\n```\n{imports[:1000]}\n```")
 
     # Cross-reference: did other lenses find related issues?
     if other_findings_on_function:

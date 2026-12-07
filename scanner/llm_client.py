@@ -173,6 +173,10 @@ def _compute_num_ctx(input_tokens: int, num_predict: int, margin: int = 512) -> 
     return _CTX_LADDER[-1]
 
 
+# Section of the judge's prompt that a trimmed retry must keep.
+_FINDING_HEADER = "\n## Finding to Verify"
+
+
 # ─── Debug dump ──────────────────────────────────────────────
 
 def _write_debug_dump(
@@ -716,7 +720,8 @@ class LLMClient:
     def _trim_user_prompt(user_prompt: str, max_chars: int) -> str:
         """
         Trim a user prompt for a retry with a small budget, keeping what
-        matters most: the code under analysis.
+        matters most: the code under analysis, and for the judge the
+        finding being judged.
 
         The prompt builders mark the target code with a "## Function
         Body" header. Context placed before it (file, headers, callers)
@@ -738,17 +743,25 @@ class LLMClient:
         # Cut at the first section after the code.
         body_end = len(tail)
         for marker in ("\n## Findings From Previous", "\n## Your Task",
-                       "\n## Functions That Call", "\n## Functions This One Calls"):
+                       "\n## Functions That Call", "\n## Functions This One Calls",
+                       _FINDING_HEADER):
             pos = tail.find(marker)
             if pos != -1:
                 body_end = min(body_end, pos)
+        finding = ""
+        pos = tail.find(_FINDING_HEADER)
+        if pos != -1:
+            end = min((p for p in (tail.find(m, pos + 1) for m in (
+                "\n## Other Findings", "\n## Your Task")) if p != -1),
+                default=len(tail))
+            finding = tail[pos:end][:max_chars // 3]
         task = ("\n\n## Your Task\nAnalyze the function above and respond "
                 "with the JSON object described in the system prompt.")
         body = tail[:body_end]
-        room = max_chars - len(task)
+        room = max_chars - len(task) - len(finding)
         if len(body) > room:
             body = body[:room] + "\n[... truncated for retry ...]\n```"
-        return body + task
+        return body + finding + task
 
     @staticmethod
     def _json_nudge_text(nudge_index: int, findings_schema: bool = True) -> str:
