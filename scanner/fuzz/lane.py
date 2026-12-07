@@ -72,7 +72,7 @@ from scanner.evidence import (
 from scanner.fuzz.build import Builder
 from scanner.fuzz.harness import (
     HarnessProposal, discover_existing_harnesses, find_repo_samples,
-    harness_assets, harvest_dictionary, parse_harness_response,
+    harness_assets, harness_calls, harvest_dictionary, parse_harness_response,
     pick_candidates, read_dictionary_files, write_dictionary, decode_token,
 )
 from scanner.fuzz.runner import ARTIFACT_PREFIXES, FuzzRunner
@@ -301,6 +301,7 @@ class FuzzLane:
         best candidates for model-written ones. Idempotent (names are
         unique), so a resumed scan keeps its targets and their progress.
         """
+        covered: set[str] = set()
         if self.cfg.use_existing_harnesses:
             scratch = os.path.realpath(self.scratch).rstrip('/') + '/'
             for harness in discover_existing_harnesses(self.repo_root):
@@ -310,6 +311,7 @@ class FuzzLane:
                     # scratch directory is inside the repository: they
                     # must never be trusted as the project's harnesses.
                     continue
+                covered |= harness_calls([os.path.join(self.repo_root, harness.path)])
                 name = "repo_" + _SAFE_NAME.sub('_', os.path.splitext(harness.path)[0])[-80:]
                 self._insert_target(
                     kind="existing", name=name, function_id=None,
@@ -318,8 +320,10 @@ class FuzzLane:
                     priority=1000.0,
                 )
         if self.cfg.generate_harnesses and self.llm is not None:
+            # Functions the project's harnesses already drive are not
+            # given a second, model-written harness.
             for function_id, score in pick_candidates(
-                    self.db, self.cfg.max_generated_targets):
+                    self.db, self.cfg.max_generated_targets, covered=covered):
                 row = self.db.execute(
                     "SELECT f.name, fi.language FROM functions f "
                     "JOIN files fi ON f.file_id = fi.id WHERE f.id = ?",

@@ -125,8 +125,34 @@ def included_sources(harness_text: str) -> list[str]:
 
 # ─── Candidate selection for generated harnesses ─────────────
 
+# A parameter that is a buffer object the harness can fill from the
+# fuzz input: OpenSSH's struct sshbuf *, OpenBSD's struct ibuf *,
+# c-ares's ares_buf_t *, ...
+BUFFER_OBJECT_PARAM = re.compile(
+    r'\b(?:struct\s+)?\w*(?:buf|buffer)\w*\s*\*', re.IGNORECASE)
+# Something a harness can make out of raw bytes: a string, a byte
+# pointer, a buffer object, a stream.
+_BYTES_PARAM = re.compile(
+    r'\b(?:char|u_char|uchar|uint8_t|unsigned\s+char|byte|u8|void)\s*(?:const\s*)?\*'
+    r'|\bFILE\s*\*|std::(?:string|vector|span)|string_view', re.IGNORECASE)
+
+
+def harness_calls(paths: list[str]) -> set[str]:
+    """Names of the functions the given harness files call directly."""
+    names: set[str] = set()
+    for path in paths:
+        try:
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                text = f.read(1_000_000)
+        except OSError:
+            continue
+        names.update(re.findall(r'\b([A-Za-z_]\w*)\s*\(', text))
+    return names
+
+
 def pick_candidates(db: sqlite3.Connection, limit: int,
-                    per_file: int = 2) -> list[tuple[int, float]]:
+                    per_file: int = 2,
+                    covered: Optional[set[str]] = None) -> list[tuple[int, float]]:
     """
     Choose the functions worth writing a harness for.
 
@@ -136,6 +162,14 @@ def pick_candidates(db: sqlite3.Connection, limit: int,
     priority (attack-surface reachability, dangerous APIs, recency, ...)
     decides. At most `per_file` per source file, so that twenty targets
     cover twenty parsers rather than one file's helpers.
+
+    A buffer object parameter (struct sshbuf *, ares_buf_t *) counts as
+    a buffer. A function chosen for its name alone must at least take
+    something bytes can be turned into (a string, a byte pointer, a
+    stream): on openssh-portable `process_sign_request2(SocketEntry *e)`
+    and `sftp_upload` ("load") were picked before any key-blob parser.
+    covered: names the project's own harnesses already call; those
+    functions are fuzzed already and are not picked again.
     """
     rows = db.execute(
         """
@@ -152,9 +186,15 @@ def pick_candidates(db: sqlite3.Connection, limit: int,
     for fid, name, params, class_name, priority, tokens, path, language in rows:
         if path.endswith(('.h', '.hpp', '.hh', '.hxx')):
             continue
-        takes_buffer = bool(BUFFER_PARAMS_PATTERN.search(params or ''))
+        bare_name = (name or '').rsplit('::', 1)[-1]
+        if covered and (name in covered or bare_name in covered):
+            continue
+        takes_buffer = bool(BUFFER_PARAMS_PATTERN.search(params or '')
+                            or BUFFER_OBJECT_PARAM.search(params or ''))
         parser_name = bool(PARSER_NAME_PATTERN.search(name or ''))
         if not (takes_buffer or parser_name):
+            continue
+        if not takes_buffer and not _BYTES_PARAM.search(params or ''):
             continue
         score = float(priority or 0)
         score += 30 if takes_buffer else 0

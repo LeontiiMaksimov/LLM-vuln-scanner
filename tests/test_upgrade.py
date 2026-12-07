@@ -2164,6 +2164,30 @@ class TestHarnessHelpers(unittest.TestCase):
                          len({p for p in ("src/vp_parse.c", "src/vp_util.c")}))
 
 
+    def test_candidates_must_be_drivable_from_bytes(self):
+        # openssh-portable: sftp_upload ("load"), process_sign_request2
+        # (SocketEntry *) and the key-blob parser its own pubkey_fuzz
+        # already calls were picked over cert_parse(struct sshbuf *).
+        from scanner.fuzz.harness import pick_candidates
+        db = make_db()
+        db.execute("INSERT INTO files (id, path, language, content_hash) "
+                   "VALUES (1, 'k.c', 'c', 'h')")
+        for fid, name, params in (
+                (1, "cert_parse", "(struct sshbuf *b, struct sshkey *key)"),
+                (2, "process_sign_request2", "(SocketEntry *e)"),
+                (3, "sftp_upload", "(struct sftp_conn *c, const char *path)"),
+                (4, "sshkey_from_blob", "(const u_char *blob, size_t len)"),
+                (5, "parse_line", "(const char *line)")):
+            db.execute("INSERT INTO functions (id, file_id, name, params, body, "
+                       "start_line, end_line, token_count, priority) "
+                       "VALUES (?, 1, ?, ?, '', 1, 2, 100, 50)", (fid, name, params))
+        chosen = {db.execute("SELECT name FROM functions WHERE id = ?",
+                             (fid,)).fetchone()[0]
+                  for fid, _ in pick_candidates(db, limit=10, per_file=10,
+                                                covered={"sshkey_from_blob"})}
+        self.assertEqual(chosen, {"cert_parse", "parse_line"})
+
+
 class TestSandbox(unittest.TestCase):
     """Runs real (harmless) commands through the sandbox."""
 

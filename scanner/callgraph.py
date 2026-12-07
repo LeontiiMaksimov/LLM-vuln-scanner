@@ -324,7 +324,8 @@ AUTH_CRYPTO_PATTERNS = [
 # bugs concentrate, and they are also the ones a fuzzer can drive.
 PARSER_NAME_PATTERN = re.compile(
     r'(pars|decod|deserial|unpack|unmarshal|inflate|decompress|extract|'
-    r'read_|_read|recv|handle|process|dissect|scan|lex|token|load|import|'
+    r'read_|_read|recv|handle|process|dissect|scan|lex|token|'
+    r'(?<!up)(?<!down)load|import|'
     r'from_(bytes|buf|wire|string))',
     re.IGNORECASE,
 )
