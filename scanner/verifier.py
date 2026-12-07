@@ -51,7 +51,7 @@ from scanner.evidence import (
     SEVERITY_RANK, TIER_CRASH, TIER_EXECUTED, quote_in_code, raise_tier,
     tier_for_verdict,
 )
-from scanner.llm_client import LLMRouter, call_failed
+from scanner.llm_client import LLMRouter, LLMUnavailableError, call_failed
 from scanner.prompts.system_prompts import JUDGE, JUDGE_MINIMAL
 from scanner.prompts.user_prompts import build_judge_prompt
 
@@ -306,7 +306,16 @@ async def run_pass_7(
                 stopped = True
                 return
             finding_id = queue.pop()
-            verdict = await judge_finding(db, llm, config, context_builder, finding_id)
+            try:
+                verdict = await judge_finding(db, llm, config, context_builder, finding_id)
+            except (asyncio.CancelledError, LLMUnavailableError):
+                raise
+            except Exception:
+                # One finding that cannot be judged must not stop Pass 7
+                # (and with it the final report) for all the others. It
+                # stays unjudged, i.e. reported as unverified.
+                logger.exception("Pass 7: judging finding %d failed", finding_id)
+                continue
             if verdict in verdicts:
                 verdicts[verdict] += 1
             ckpt.advance(finding_id)

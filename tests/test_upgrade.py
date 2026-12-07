@@ -915,6 +915,30 @@ class TestJudge(unittest.TestCase):
             (finding_id,)).fetchone()
         return verdict, row
 
+    def test_one_unjudgeable_finding_does_not_stop_pass_7(self):
+        from unittest import mock
+        from scanner import verifier
+        from scanner.llm_client import LLMClient, LLMRouter
+        first, second = self.add_finding(1), self.add_finding(1)
+        real = verifier.judge_finding
+
+        async def judge(db, llm, config, ctx, finding_id):
+            if finding_id == first:
+                raise KeyError("scripted")
+            return await real(db, llm, config, ctx, finding_id)
+
+        reply = {"verdict": "CONFIRMED", "reasoning": "r"}
+        with FakeLLMServer(lambda r: json.dumps(reply)) as server:
+            self.config.llm = llm_config(server)
+            client = LLMClient(self.config.llm)
+            client.backend.resolve_model()
+            with mock.patch.object(verifier, "judge_finding", judge), \
+                    self.assertLogs("scanner.verifier", level="ERROR"):
+                asyncio.run(verifier.run_pass_7(
+                    self.db, LLMRouter.single(client), self.config))
+        statuses = dict(self.db.execute("SELECT id, verification_status FROM llm_findings"))
+        self.assertEqual(statuses, {first: None, second: "CONFIRMED"})
+
     def test_confirmed_raises_the_tier(self):
         verdict, row = self.judge(self.add_finding(1), {
             "verdict": "CONFIRMED", "reasoning": "no guard",
