@@ -30,10 +30,12 @@ CALL GRAPH RESOLUTION:
     2. Same-directory/module (confidence 0.7)
     3. First match anywhere (confidence 0.3)
 
-    For C codebases we ideally augment this with cflow output (Pass 1).
+    For C, edges resolved by cflow (run at the end of Pass 2) are added
+    at full confidence.
 """
 
 from __future__ import annotations
+import functools
 import json
 import re
 import sqlite3
@@ -405,12 +407,29 @@ def effective_max_group_tokens(
     return max(configured, min(60000, room))
 
 
+@functools.lru_cache(maxsize=None)
+def _combined(patterns: tuple[str, ...]) -> re.Pattern:
+    return re.compile('|'.join(f'(?:{p})' for p in patterns), re.IGNORECASE)
+
+
 def _matches_any(text: str, patterns: list[str]) -> bool:
     """True if any of the patterns matches the text (case-insensitive)."""
-    for p in patterns:
-        if re.search(p, text, re.IGNORECASE):
-            return True
-    return False
+    # One search with the patterns as alternatives, not one per pattern:
+    # Pass 3 runs this over every function body, several lists each, and
+    # the per-pattern form dominated its run time.
+    return bool(patterns) and _combined(tuple(patterns)).search(text) is not None
+
+
+def _rows_by_id(cursor: sqlite3.Cursor, query: str, ids: list[int],
+               chunk: int = 900) -> list[tuple]:
+    """Run `query` (with one "IN ({})") over `ids` in chunks that stay
+    under SQLite's bound-parameter limit."""
+    rows: list[tuple] = []
+    for i in range(0, len(ids), chunk):
+        part = ids[i:i + chunk]
+        rows += cursor.execute(
+            query.format(','.join('?' * len(part))), part).fetchall()
+    return rows
 
 
 # ─── Call graph construction ─────────────────────────────────
@@ -563,12 +582,13 @@ def compute_risk_scores(
     boosts: dict[int, float] = {}
     sources: set[int] = set()
 
-    # Per-function facts for the ordering boosts, fetched once.
+    # Per-function facts, fetched once (not one query per function).
     meta = {
         row[0]: row[1:]
         for row in cursor.execute(
             """
-            SELECT f.id, f.name, f.params, fi.last_modified
+            SELECT f.id, f.name, f.params, fi.last_modified, f.body,
+                   f.token_count
             FROM functions f JOIN files fi ON f.file_id = fi.id
             """
         ).fetchall()
@@ -576,27 +596,31 @@ def compute_risk_scores(
     recent_cutoff = _recent_cutoff(
         [m[2] for m in meta.values()], config.recent_days
     )
+    sast_counts = dict(cursor.execute(
+        """
+        SELECT f.id, COUNT(*) FROM sast_findings sf
+        JOIN functions f ON sf.file_id = f.file_id
+        WHERE sf.line_start >= f.start_line AND sf.line_start <= f.end_line
+        GROUP BY f.id
+        """
+    ).fetchall())
 
     for func_id in G.nodes():
         node_data = G.nodes[func_id]
         lang = node_data.get('language', 'c')
         score = 0.0
 
-        # Fetch the function body
-        row = cursor.execute(
-            'SELECT body FROM functions WHERE id = ?', (func_id,)
-        ).fetchone()
-        if not row:
+        if func_id not in meta:
             continue
-        body = row[0]
+        name, params, last_modified, body, token_count = meta[func_id]
 
         # Factor: handles untrusted input
-        if _matches_any(body, INPUT_PATTERNS.get(lang, [])):
+        is_source = _matches_any(body, INPUT_PATTERNS.get(lang, []))
+        if is_source:
             score += config.handles_user_input
             sources.add(func_id)
 
         # Ordering boosts (do not change the 0-100 risk score).
-        name, params, last_modified = meta.get(func_id, ('', '', ''))
         boost = 0.0
         if PARSER_NAME_PATTERN.search(name or ''):
             boost += config.parser_like * (
@@ -609,8 +633,13 @@ def compute_risk_scores(
         boosts[func_id] = boost
 
         # Factor: contains dangerous APIs
-        if _matches_any(body, DANGEROUS_APIS.get(lang, [])):
+        is_sink = _matches_any(body, DANGEROUS_APIS.get(lang, []))
+        if is_sink:
             score += config.dangerous_apis
+        # Kept on the node for form_function_groups (taint paths run
+        # from these sources to these sinks).
+        node_data['input_source'] = is_source
+        node_data['dangerous_sink'] = is_sink
 
         # Factor: network/database I/O
         if _matches_any(body, NETWORK_PATTERNS):
@@ -628,24 +657,12 @@ def compute_risk_scores(
             score += config.high_in_degree // 2
 
         # Factor: existing SAST findings
-        sast_count = cursor.execute(
-            """
-            SELECT COUNT(*) FROM sast_findings sf
-            JOIN functions f ON sf.file_id = f.file_id
-            WHERE f.id = ?
-            AND sf.line_start >= f.start_line
-            AND sf.line_start <= f.end_line
-            """,
-            (func_id,)
-        ).fetchone()[0]
+        sast_count = sast_counts.get(func_id, 0)
         if sast_count > 0:
             score += min(config.has_sast_findings, sast_count * 3)
 
         # Factor: large/complex function
-        token_row = cursor.execute(
-            'SELECT token_count FROM functions WHERE id = ?', (func_id,)
-        ).fetchone()
-        if token_row and token_row[0] > 500:
+        if token_count > 500:
             score += config.large_function
 
         # Factor: concurrency primitives (locks, threads, atomics)
@@ -753,23 +770,25 @@ def form_function_groups(
         priorities[row[0]] = row[2] or 0.0
     seen_groups: set[tuple] = set()
 
-    # Identify input sources and dangerous sinks (already partially done
-    # in risk scoring, but we need the actual sets for path-finding)
+    # Input sources and dangerous sinks, as compute_risk_scores marked
+    # them on the nodes (matched here only for nodes it did not see).
     sources: set[int] = set()
     sinks: set[int] = set()
-
-    for func_id in G.nodes():
-        lang = G.nodes[func_id].get('language', 'c')
-        body_row = cursor.execute(
-            'SELECT body FROM functions WHERE id = ?', (func_id,)
-        ).fetchone()
-        if not body_row:
+    unmarked = [n for n, data in G.nodes(data=True) if 'input_source' not in data]
+    bodies = dict(_rows_by_id(
+        cursor, 'SELECT id, body FROM functions WHERE id IN ({})', unmarked))
+    for func_id, data in G.nodes(data=True):
+        if 'input_source' in data:
+            is_source, is_sink = data['input_source'], data['dangerous_sink']
+        elif func_id in bodies:
+            lang = data.get('language', 'c')
+            is_source = _matches_any(bodies[func_id], INPUT_PATTERNS.get(lang, []))
+            is_sink = _matches_any(bodies[func_id], DANGEROUS_APIS.get(lang, []))
+        else:
             continue
-        body = body_row[0]
-
-        if _matches_any(body, INPUT_PATTERNS.get(lang, [])):
+        if is_source:
             sources.add(func_id)
-        if _matches_any(body, DANGEROUS_APIS.get(lang, [])):
+        if is_sink:
             sinks.add(func_id)
 
     grouped_funcs: set[int] = set()
@@ -785,27 +804,11 @@ def form_function_groups(
         if source not in G_high_conf:
             continue
 
-        # Find all sinks reachable from this source within depth 5
-        try:
-            descendants = nx.descendants_at_distance(G_high_conf, source, 1) | \
-                         nx.descendants_at_distance(G_high_conf, source, 2) | \
-                         nx.descendants_at_distance(G_high_conf, source, 3) | \
-                         nx.descendants_at_distance(G_high_conf, source, 4) | \
-                         nx.descendants_at_distance(G_high_conf, source, 5)
-        except nx.NetworkXError:
-            continue
-
-        reachable_sinks = sinks & descendants
-        if not reachable_sinks:
-            continue
-
-        for sink in reachable_sinks:
-            try:
-                # Use the shortest path to avoid combinatorial explosion
-                path = nx.shortest_path(G_high_conf, source, sink)
-            except (nx.NetworkXNoPath, nx.NodeNotFound):
-                continue
-
+        # A shortest path (one per pair, to avoid combinatorial
+        # explosion) to every sink within depth 5, from a single BFS.
+        paths = nx.single_source_shortest_path(G_high_conf, source, cutoff=5)
+        for sink in sinks & paths.keys():
+            path = paths[sink]
             if len(path) < 2:
                 continue
 
@@ -909,29 +912,3 @@ def get_neighbor_signatures(
         })
     return result
 
-
-def find_transitive_callers(
-    G: nx.DiGraph,
-    func_id: int,
-    max_depth: int = 3
-) -> set[int]:
-    """
-    Find all functions that transitively call `func_id` up to max_depth.
-    Used for incremental scan invalidation.
-    """
-    affected: set[int] = set()
-    if func_id not in G:
-        return affected
-
-    frontier = {func_id}
-    for _ in range(max_depth):
-        new_callers: set[int] = set()
-        for fid in frontier:
-            new_callers.update(G.predecessors(fid))
-        new_callers -= affected
-        if not new_callers:
-            break
-        affected.update(new_callers)
-        frontier = new_callers
-
-    return affected
