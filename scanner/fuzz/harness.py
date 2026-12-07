@@ -32,6 +32,11 @@ CPP_EXTENSIONS = ('.cc', '.cpp', '.cxx', '.c++')
 SOURCE_EXTENSIONS = C_EXTENSIONS + CPP_EXTENSIONS
 
 _ENTRY_POINT = re.compile(r'\bLLVMFuzzerTestOneInput\s*\(')
+# A definition, not a declaration or a call: a standalone driver that
+# declares the entry point and calls it from main() (c-ares's
+# test/ares-fuzz.c, AFL drivers) is not a harness.
+_ENTRY_POINT_DEFINITION = re.compile(
+    r'\bLLVMFuzzerTestOneInput\s*\([^;{}()]*\)\s*(?:noexcept\s*)?\{')
 _SOURCE_INCLUDE = re.compile(
     r'^\s*#\s*include\s*"([^"]+\.(?:c|cc|cpp|cxx))"', re.MULTILINE)
 
@@ -73,7 +78,7 @@ def discover_existing_harnesses(repo_root: str, limit: int = 200) -> list[Existi
                     text = f.read()
             except OSError:
                 continue
-            if not _ENTRY_POINT.search(text):
+            if not _ENTRY_POINT_DEFINITION.search(text):
                 continue
             seed_dirs, dict_files = harness_assets(full)
             found.append(ExistingHarness(
@@ -346,7 +351,10 @@ def read_dictionary_files(paths: list[str]) -> list[bytes]:
 
 _SAMPLE_DIR = re.compile(
     r'^(corpus|corpora|seeds?|seed_corpus|testdata|test[-_]data|samples?|'
-    r'fixtures?|examples?|testcases?|test[-_]vectors?|vectors)$', re.IGNORECASE)
+    r'fixtures?|examples?|testcases?|test[-_]vectors?|vectors|'
+    # fuzzer inputs kept under their own name (c-ares: test/fuzzinput,
+    # test/fuzznames)
+    r'fuzz[-_]?(?:inputs?|names|corpus|cases|data|seeds?))$', re.IGNORECASE)
 _NOT_A_SAMPLE = SOURCE_EXTENSIONS + (
     '.h', '.hpp', '.py', '.sh', '.md', '.txt', '.cmake', '.mk', '.am',
     '.in', '.o', '.a', '.so', '.yml', '.yaml', '.toml', '.rst', '.java',

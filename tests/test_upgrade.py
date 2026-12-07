@@ -2127,6 +2127,29 @@ class TestHarnessHelpers(unittest.TestCase):
         self.assertTrue(found[0].seed_dirs[0].endswith("vp_fuzz_message_seed_corpus"))
         self.assertTrue(any(p.endswith("hello.vp") for p in find_repo_samples(str(FIXTURE))))
 
+    def test_a_driver_that_calls_the_entry_point_is_not_a_harness(self):
+        # c-ares ships test/ares-fuzz.c, an AFL-style main() that declares
+        # LLVMFuzzerTestOneInput and calls it; it was planned as a fuzz
+        # target (and could never link against libFuzzer's main). Its
+        # corpora are test/fuzzinput and test/fuzznames.
+        from scanner.fuzz.harness import discover_existing_harnesses, find_repo_samples
+        repo = tempfile.mkdtemp(prefix="vulnscan-harness-")
+        self.addCleanup(shutil.rmtree, repo, True)
+        os.makedirs(os.path.join(repo, "test", "fuzzinput"))
+        with open(os.path.join(repo, "test", "fuzzinput", "0001"), "wb") as f:
+            f.write(b"\x12\x34")
+        with open(os.path.join(repo, "test", "fuzz.c"), "w") as f:
+            f.write("int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n);\n"
+                    "int LLVMFuzzerTestOneInput(const unsigned char *d,\n"
+                    "                           unsigned long n)\n{\n  return 0;\n}\n")
+        with open(os.path.join(repo, "test", "driver.c"), "w") as f:
+            f.write("int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n);\n"
+                    "int main(void) { return LLVMFuzzerTestOneInput(0, 0); }\n")
+        found = discover_existing_harnesses(repo)
+        self.assertEqual([h.path for h in found], ["test/fuzz.c"])
+        self.assertEqual([os.path.relpath(p, repo) for p in find_repo_samples(repo)],
+                         ["test/fuzzinput/0001"])
+
     def test_candidates_are_buffer_taking_parsers(self):
         from scanner.fuzz.harness import pick_candidates
         db = make_db()

@@ -209,6 +209,17 @@ class FuzzLane:
         except Exception as e:      # never let a build problem kill the scan
             ok = False
             self.builder.prepare_error = f"{type(e).__name__}: {e}"
+        if ok:
+            harnesses = [os.path.join(self.builder.source_root, r[0]) for r in
+                         self.db.execute("SELECT source_path FROM fuzz_targets "
+                                         "WHERE kind = 'existing'")]
+            unclaimed = self.builder.unclaimed_fuzzers(harnesses)
+            if unclaimed:
+                logger.warning(
+                    "Fuzz build: %d executable(s) in $OUT (%s) are not named "
+                    "after any harness source in the repository and are not "
+                    "used: %s", len(unclaimed), self.builder.out_dir,
+                    ", ".join(unclaimed[:10]))
         if not ok:
             self.failed_reason = self.builder.prepare_error
             logger.error(
@@ -681,17 +692,40 @@ class FuzzLane:
                    "(README 'Fuzz builds')."))
             return False
 
-        # Seeds and dictionary shipped with the harness.
-        seed_dirs, dict_files = harness_assets(
-            os.path.join(self.repo_root, target["source_path"]))
+        # Seeds and dictionary shipped with the harness: by the OSS-Fuzz
+        # naming conventions next to it, and in $OUT when the recipe
+        # built the fuzzer.
+        repo_harness = os.path.join(self.repo_root, target["source_path"])
+        seed_dirs, dict_files = harness_assets(repo_harness)
+        out_corpus, out_dict = self.builder.out_assets(harness_path)
+        if out_dict:
+            dict_files = [*dict_files, out_dict]
         seed_dir = os.path.join(work_dir, "seeds")
         self.sandbox.make_writable_dir(seed_dir)
         copied = 0
         for directory in seed_dirs:
             copied += _copy_seed_files(directory, seed_dir, limit=500 - copied)
+        if out_corpus:
+            copied += _extract_seed_zip(out_corpus, seed_dir, limit=500 - copied)
+        if not copied:
+            # No corpus of its own: sample inputs shipped with the project
+            # (test vectors, testdata/ - for openssh-portable the keys
+            # next to its fuzzers), nearest to the harness first.
+            samples = find_repo_samples(os.path.dirname(repo_harness), limit=500)
+            samples += [p for p in find_repo_samples(self.repo_root, limit=500)
+                        if p not in samples]
+            for index, sample in enumerate(samples[:500]):
+                try:
+                    shutil.copyfile(sample, os.path.join(seed_dir, f"repo_{index:03d}"))
+                    copied += 1
+                except OSError:
+                    pass
         write_dictionary(os.path.join(work_dir, "fuzz.dict"),
                          read_dictionary_files(dict_files))
         self.sandbox.give(work_dir)
+        logger.info("[fuzz] %s: %s; %d seed input(s)", target["name"],
+                    result.output if self.builder.prebuilt_fuzzer(harness_path)
+                    else "harness compiled", copied)
         return True
 
     async def _build_generated(
@@ -1732,6 +1766,29 @@ def _remove(path: str) -> None:
         os.remove(path)
     except OSError:
         pass
+
+
+def _extract_seed_zip(path: str, dst_dir: str, limit: int,
+                      max_bytes: int = 1_000_000) -> int:
+    """Unpack an OSS-Fuzz <name>_seed_corpus.zip (files only, flattened,
+    bounded in number and size)."""
+    import zipfile
+    copied = 0
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                if copied >= limit:
+                    break
+                if info.is_dir() or info.file_size > max_bytes:
+                    continue
+                name = _SAFE_NAME.sub('_', os.path.basename(info.filename))[:40]
+                with archive.open(info) as src, open(os.path.join(
+                        dst_dir, f"zip_{copied:04d}_{name}"), "wb") as dst:
+                    dst.write(src.read(max_bytes + 1)[:max_bytes])
+                copied += 1
+    except (OSError, zipfile.BadZipFile) as e:
+        logger.warning("[fuzz] could not read seed corpus %s: %s", path, e)
+    return copied
 
 
 def _copy_seed_files(src_dir: str, dst_dir: str, limit: int,
