@@ -786,7 +786,8 @@ async def run_scan(
             status.update(pass_num=4, pass_name='analysis')
             stats, engine = await run_analysis(
                 db, llm, G, config, lane=lane, deadline=deadline,
-                functions=should_run_pass(4), groups=should_run_pass(5))
+                functions=should_run_pass(4), groups=should_run_pass(5),
+                context_builder=context_builder)
             logger.info(f"Passes 4+5 done: {stats}")
             status.update(pass_4_stats=stats)
 

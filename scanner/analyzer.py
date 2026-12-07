@@ -240,6 +240,7 @@ class AnalysisEngine:
         config: Config,
         lane=None,                       # Optional[scanner.fuzz.lane.FuzzLane]
         deadline: Optional[float] = None,
+        context_builder: Optional[ContextBuilder] = None,
     ):
         self.db = db
         self.llm = llm
@@ -247,7 +248,7 @@ class AnalysisEngine:
         self.config = config
         self.lane = lane
         self.deadline = deadline
-        self.context = ContextBuilder(db, G, config.target.repo_root)
+        self.context = context_builder or ContextBuilder(db, G, config.target.repo_root)
         self.client = llm.client("analysis")
         self.stats = {
             'functions_analyzed': 0, 'groups_analyzed': 0, 'llm_calls': 0,
@@ -820,6 +821,7 @@ async def run_analysis(
     deadline: Optional[float] = None,
     functions: bool = True,
     groups: bool = True,
+    context_builder: Optional[ContextBuilder] = None,
 ) -> tuple[dict, AnalysisEngine]:
     """
     Passes 4 and 5 as one prioritised run. Returns (stats, engine); the
@@ -828,7 +830,8 @@ async def run_analysis(
     """
     functions = functions and config.passes.individual_analysis.enabled
     groups = groups and config.passes.grouped_analysis.enabled
-    engine = AnalysisEngine(db, llm, G, config, lane=lane, deadline=deadline)
+    engine = AnalysisEngine(db, llm, G, config, lane=lane, deadline=deadline,
+                            context_builder=context_builder)
     total = engine.load_queue(functions, groups)
     lens_config = config.passes.individual_analysis
     logger.info(
