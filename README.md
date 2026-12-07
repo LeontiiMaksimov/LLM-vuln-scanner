@@ -365,6 +365,12 @@ fuzzing:
     include_dirs: [include, src]
 ```
 
+To write a recipe for your own project, start from a tested one in
+`examples/`: `openssh-portable.yaml` (autotools), `c-ares.yaml` (CMake)
+and `config.i2pd.yaml` (a C++ Makefile, with hand-written harnesses in
+`examples/i2pd-harnesses/`). Each names the exact packages and commands
+it was run with.
+
 Try a recipe before a long scan; no model is needed:
 
 ```bash
@@ -550,7 +556,9 @@ the HTML report, for inspection.
 
 ```
 config.example.yaml        every option, documented (Strata by default)
-config.i2pd.yaml           example for a C++ project (Ollama; fuzzing part untested)
+config.i2pd.yaml           example for a C++ project (its fuzzing recipe was run on i2pd; the Ollama LLM part was not)
+examples/                  tested fuzzing recipes: openssh-portable.yaml,
+                           c-ares.yaml, i2pd-harnesses/ + README-i2pd.txt
 requirements.txt
 scripts/setup-debian.sh    system packages, venv, fuzzing toolchain
 scripts/run-scan.sh        launch wrapper

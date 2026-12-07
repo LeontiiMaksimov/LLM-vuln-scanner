@@ -336,6 +336,7 @@ class ProgressDaemon(_Periodic):
             'findings_by_tier': tiers,
             'fuzz_targets': fuzz[0], 'fuzz_targets_active': fuzz[1],
             'fuzz_executions': int(fuzz[2]), 'crashes_reproduced': crashes,
+            'elapsed_seconds': int(elapsed),
         }
         if self.llm is not None:
             snap['model_calls'] = sum(c.stats.total_requests for c in self.llm.clients())
@@ -357,6 +358,9 @@ class ProgressDaemon(_Periodic):
             f"{t['executed_check']} executed check, {t['judge_confirmed']} "
             f"judge-confirmed, {t['unverified']} unverified")
         if snap['fuzz_targets']:
+            # Executions are counted when a slice ends, so this number only
+            # moves at slice boundaries; the wall-clock "elapsed" below
+            # keeps advancing so a long slice does not look hung.
             parts.append(
                 f"fuzz: {snap['fuzz_targets_active']}/{snap['fuzz_targets']} targets "
                 f"active, {snap['fuzz_executions']:,} execs in finished slices")
@@ -366,6 +370,15 @@ class ProgressDaemon(_Periodic):
         if snap['eta_hours'] is not None:
             parts.append(f"{snap['items_per_hour']:.0f} items/h, LLM lane ETA "
                          f"~{snap['eta_hours']:.1f} h")
+        el = snap.get('elapsed_seconds')
+        if el:
+            if el < 90:
+                shown = f"{el}s"
+            elif el < 5400:
+                shown = f"{el // 60}m"
+            else:
+                shown = f"{el / 3600:.1f}h"
+            parts.append(f"elapsed {shown}")
         return " | ".join(parts)
 
     def tick(self) -> None:

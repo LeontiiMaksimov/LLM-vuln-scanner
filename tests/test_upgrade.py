@@ -3035,9 +3035,10 @@ class TestCommandLine(unittest.TestCase):
             'findings_by_tier': {'crash_reproduced': 1, 'executed_check': 0,
                                  'judge_confirmed': 2, 'unverified': 3},
             'fuzz_targets': 4, 'fuzz_targets_active': 2, 'fuzz_executions': 12345,
-            'crashes_reproduced': 1, 'model_calls': 50, 'model_failures': 2})
+            'crashes_reproduced': 1, 'model_calls': 50, 'model_failures': 2,
+            'elapsed_seconds': 600})
         for text in ("[analysis]", "functions 10/40 (1 failed)", "1 reproduced crash",
-                     "12,345 execs", "2 failed", "ETA ~0.3 h"):
+                     "12,345 execs", "2 failed", "ETA ~0.3 h", "elapsed 10m"):
             self.assertIn(text, line)
         # --fuzz-only analyses nothing; "functions 0/40" read as stuck.
         line = ProgressDaemon.format({
