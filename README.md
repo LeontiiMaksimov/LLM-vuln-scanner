@@ -533,12 +533,12 @@ SCANNER_E2E_REQUIRE_FUZZ=1 venv/bin/python -m unittest tests.test_scanner tests.
 |---|---|---|
 | `tests.test_scanner` | 45 | the original unit tests: config, schema, gitignore, cflow parsing, prompts, dedup, risk patterns, reporter |
 | `tests.test_upgrade` | 160 | backends over HTTP against the fake server, retry and outage handling, schema migration, config loading and errors, extraction and inventory, evidence tiers, prioritisation and taint groups, cflow, context assembly, prompt text, the judge's refutation rule, report content, ordering and clustering, SARIF locations, sanitizer parsing, harness parsing, sandbox, crash deduplication, toolchain detection, CLI, preflight output |
-| `tests.test_e2e` | 18 | whole scans of `tests/fixtures/vulnparse`: 11 LLM-only, 6 with real clang/libFuzzer (including `--test-build`), 1 Ctrl-C during Phase A in a subprocess |
+| `tests.test_e2e` | 24 | whole scans of `tests/fixtures/vulnparse`: 11 LLM-only, 12 with real clang/libFuzzer (including `--test-build` and the auto-mode closure cases drawn from openssh and i2pd), 1 Ctrl-C during Phase A in a subprocess |
 
-223 tests. No GPU, model or network is needed. The whole suite takes
-about two and a half minutes, nearly all of it the real fuzzing runs.
+239 tests. No GPU, model or network is needed. The whole suite takes
+about three and a half minutes, nearly all of it the real fuzzing runs.
 
-The six fuzzing tests are skipped, with the reason, when clang,
+The fuzzing tests are skipped, with the reason, when clang,
 libFuzzer or the sanitizer runtimes are missing. Set
 `SCANNER_E2E_REQUIRE_FUZZ=1` to make that a failure instead (do this in
 CI). `SCANNER_E2E_KEEP=1` keeps each test's working directory, including
