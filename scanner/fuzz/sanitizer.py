@@ -76,6 +76,13 @@ _LOCATION = re.compile(r'^(?P<file>.+?):(?P<line>\d+)(?::\d+)?$')
 
 # UBSan message -> short stable bug type.
 _UBSAN_KINDS = (
+    # Order matters: the first needle found wins, so the specific
+    # phrases come before the generic "index" / "null pointer" ones
+    # ("pointer index expression ..." is pointer arithmetic overflow, not
+    # an array index; "applying non-zero offset 8 to null pointer" too).
+    ("pointer index expression", "pointer-overflow"),
+    ("applying non-zero offset", "pointer-overflow"),
+    ("applying zero offset to null pointer", "pointer-overflow"),
     ("signed integer overflow", "signed-integer-overflow"),
     ("unsigned integer overflow", "unsigned-integer-overflow"),
     ("division by zero", "integer-divide-by-zero"),
@@ -88,8 +95,6 @@ _UBSAN_KINDS = (
     ("variable length array", "vla-bound"),
     ("execution reached", "unreachable-or-missing-return"),
     ("load of value", "invalid-value-load"),
-    ("pointer index expression", "pointer-overflow"),
-    ("applying non-zero offset", "pointer-overflow"),
 )
 
 
@@ -147,7 +152,15 @@ def parse_report(output: str, exit_code: int = 1) -> SanitizerReport:
         # ...", "attempting double-free on ..."
         if what.startswith('attempting '):
             what = what[len('attempting '):]
-        report.bug_type = re.split(r'[ :(]', what, maxsplit=1)[0] or what
+        if report.tool == 'LeakSanitizer' or what.startswith('detected memory leaks'):
+            # "LeakSanitizer: detected memory leaks": a leak, not a fault.
+            report.bug_type = 'memory-leak'
+        elif 'out of memory' in what or what.startswith('allocator is out of'):
+            # "AddressSanitizer: out of memory: allocator is trying to
+            # allocate 0x... bytes" - resource exhaustion, not corruption.
+            report.bug_type = 'out-of-memory'
+        else:
+            report.bug_type = re.split(r'[ :(]', what, maxsplit=1)[0] or what
         start = i
         break
 
@@ -351,6 +364,7 @@ _OTHER_TYPES = {
     'unexpected-exit': ('CWE-705', 'LOW'),
     'timeout': ('CWE-835', 'LOW'),
     'out-of-memory': ('CWE-789', 'LOW'),
+    'memory-leak': ('CWE-401', 'LOW'),
     'signed-integer-overflow': ('CWE-190', 'LOW'),
     'unsigned-integer-overflow': ('CWE-190', 'LOW'),
     'integer-divide-by-zero': ('CWE-369', 'MEDIUM'),
@@ -368,6 +382,12 @@ _OTHER_TYPES = {
 # Resource-exhaustion results; reported only on request
 # (fuzzing.report_timeouts_and_ooms).
 RESOURCE_BUG_TYPES = ('timeout', 'out-of-memory')
+
+# Results that are real and reproducible but are not memory corruption:
+# even when reported they never reach the crash_reproduced tier, never
+# raise the tier of an LLM finding about memory safety, and are not
+# minimised as crashes.
+NON_FAULT_BUG_TYPES = RESOURCE_BUG_TYPES + ('memory-leak',)
 
 
 def classify(report: SanitizerReport) -> tuple[str, str]:
@@ -411,6 +431,14 @@ def rule_triage(report: SanitizerReport) -> Optional[tuple[str, str, str]]:
     if not relevant:
         # Symbolized, yet nothing from target or harness: a fault with
         # only runtime/libc frames carries no information about either.
+        return None
+    first_harness = next(
+        (i for i, f in enumerate(report.frames) if f.origin == "harness"), None)
+    if first_harness is not None and any(
+            f.origin == "unknown" for f in report.frames[:first_harness]):
+        # Frames above the harness that could not be attributed (a
+        # relative debug path from a project build, an unsymbolised
+        # library): they may well be target code. Not provable either way.
         return None
     if not any(f.origin == "target" for f in relevant):
         return (

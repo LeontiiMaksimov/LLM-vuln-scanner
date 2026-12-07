@@ -124,11 +124,12 @@ _CWE_TO_FAMILY = {
 
 # Families a sanitizer crash can speak to. An integer bug typically
 # surfaces as an out-of-bounds access, so those two corroborate each
-# other.
+# other. (Lifetime and resource do not: a leak, a timeout or a stack
+# overflow from recursion is no evidence of a use-after-free, nor the
+# other way round.)
 _COMPATIBLE = {
     frozenset(("memory-bounds", "integer")),
     frozenset(("memory-bounds", "uninitialized")),
-    frozenset(("memory-lifetime", "resource")),
 }
 
 _CWE_NUMBER = re.compile(r'(\d+)')
