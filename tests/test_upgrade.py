@@ -1266,6 +1266,23 @@ class TestReportOrdering(unittest.TestCase):
         self.assertIn("proj &lt;b&gt;", html)
         self.assertLess(html.index("REPRODUCED CRASH"), html.index("Judge-confirmed (not executed) (1)"))
         self.assertIn("cd /w &amp;&amp; ./fuzzer input", html)
+        self.assertIn("Scanned:", html)
+
+    def test_report_lists_targets_that_did_not_build_and_partial_runs(self):
+        from scanner.reporter import build_html, fetch_report, scan_overview
+        self.db.execute(
+            "INSERT INTO fuzz_targets (kind, name, status, work_dir, error_message) "
+            "VALUES ('existing', 'repo_fuzz_x', 'build_failed', '/s/t/repo_fuzz_x', "
+            "'cc ...\nfuzz_x.c:3:10: fatal error: config.h: No such file\n1 error generated.')")
+        self.db.execute("INSERT INTO scan_runs (repo_root, status, notes) VALUES "
+                        "('/src', 'partial', '40 functions not analysed (time budget)')")
+        overview = scan_overview(self.db)
+        html = build_html(fetch_report(self.db), overview, [], "p", final=True)
+        self.assertIn("Fuzz targets that did not build (1)", html)
+        self.assertIn("config.h: No such file", html)
+        self.assertIn("/s/t/repo_fuzz_x/build.sh", html)
+        self.assertIn("Partial scan: 40 functions not analysed (time budget)", html)
+        self.assertIn("--resume", html)
 
 
 # ═══════════════════════════════════════════════════════════════

@@ -593,6 +593,23 @@ class TestFuzzingScan(EndToEndCase):
         "include_dirs": ["include"],
     }
 
+    def test_test_build_reports_what_builds_and_what_does_not(self):
+        """--test-build: recipe plus repository harnesses, no model, no scan."""
+        config = self.make_config(fuzzing={"build": dict(self.RECIPE)})
+        self.require_toolchain(config)
+        self.assertEqual(asyncio.run(scanner_main.run_test_build(config)), 0)
+        console = scanner_main.console.file.getvalue()
+        self.assertIn("Recipe OK", console)
+        self.assertIn("OK   fuzz/vp_fuzz_message.c", console)
+        # Without the library on the link line the harness cannot link,
+        # and the failure names the missing symbol.
+        config = self.make_config(fuzzing={"build": dict(self.RECIPE, link_args=[])})
+        self.assertEqual(asyncio.run(scanner_main.run_test_build(config)), 4)
+        console = scanner_main.console.file.getvalue()
+        self.assertIn("FAIL", console)
+        self.assertIn("undefined reference", console)
+        self.assertEqual(self.server.requests, [])
+
     def test_recipe_build_links_harnesses_against_the_projects_own_build(self):
         """build.mode recipe: `make` in a copy of the repo, then link."""
         self.server.stop()

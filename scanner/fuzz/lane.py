@@ -666,11 +666,19 @@ class FuzzLane:
             self._set_target(
                 target["id"], status="build_failed",
                 error_message=_tail(result.output, 1500))
+            first_error = next(
+                (line.strip() for line in result.output.splitlines()
+                 if re.search(r'\berror\b|undefined reference|undefined symbol', line)),
+                _tail(result.output, 200).strip())
             logger.warning(
-                "[fuzz] existing harness %s did not build in %s mode%s",
-                target["source_path"], self.cfg.build.mode,
-                "" if self.cfg.build.mode == "recipe" else
-                " (a fuzzing.build recipe is usually needed for project harnesses)")
+                "[fuzz] existing harness %s did not build in %s mode: %s\n"
+                "  build script: %s\n  %s",
+                target["source_path"], self.cfg.build.mode, first_error[:300],
+                result.script or "?",
+                "Try the build alone with --test-build. "
+                + ("" if self.cfg.build.mode == "recipe" else
+                   "Project harnesses usually need a fuzzing.build recipe "
+                   "(README 'Fuzz builds')."))
             return False
 
         # Seeds and dictionary shipped with the harness.
@@ -813,8 +821,9 @@ class FuzzLane:
 
         self._set_target(target["id"], status="build_failed",
                          error_message=_tail(last_output, 1500))
-        logger.info("[fuzz] %s: no buildable harness after %d attempts",
-                    target["name"], attempts)
+        logger.info("[fuzz] %s: no buildable harness after %d attempts (last "
+                    "build script: %s; the report lists targets that did not build)",
+                    target["name"], attempts, os.path.join(work_dir, "build.sh"))
         return False
 
     def _save_proposal(self, work_dir: str, proposal: HarnessProposal,

@@ -43,6 +43,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -1224,6 +1225,92 @@ async def run_check(config: Config, no_fuzz: bool = False) -> int:
     return 0
 
 
+async def run_test_build(config: Config, harness: str = "") -> int:
+    """
+    --test-build [HARNESS]: try the fuzz build without scanning. Runs the
+    recipe (recipe mode), then builds the given harness, or every
+    LLVMFuzzerTestOneInput harness in the repository, and prints for
+    each one the binary or the first compiler errors. No model needed.
+    """
+    from scanner.fuzz.build import Builder
+    from scanner.fuzz.harness import discover_existing_harnesses
+
+    console.rule("[bold cyan]Fuzz build test")
+    caps = await toolchain.detect(
+        config.fuzzing, config.target.repo_root, config.target.languages)
+    _log_fuzz_state(caps, True, "")
+    if not caps.enabled:
+        return 4
+    repo = config.target.repo_root
+    if harness:
+        path = os.path.abspath(harness)
+        if not os.path.isfile(path):
+            console.print(f"[bold red]error:[/] no such harness file: {escape(harness)}")
+            return 5
+        language = 'cpp' if path.lower().endswith(('.cc', '.cpp', '.cxx', '.c++')) else 'c'
+        harnesses = [(os.path.basename(path), path, language)]
+    else:
+        harnesses = [(h.path, os.path.join(repo, h.path), h.language)
+                     for h in discover_existing_harnesses(repo)]
+
+    # Auto mode finds the sources a harness needs through the function
+    # index, so build one (Phase A without SAST: seconds to minutes).
+    db = sqlite3.connect(":memory:")
+    init_database(db, str(Path(__file__).parent.parent / 'sql' / 'schema.sql'))
+    run_inventory(repo, db, config.filtering, config.target.languages)
+    run_extraction(repo, db, parallel=config.limits.parser_threads)
+
+    scratch = os.path.join(config.fuzzing.scratch_dir, "build-test")
+    caps.sandbox.make_writable_dir(scratch)
+    builder = Builder(config.fuzzing, caps.sandbox, repo, db)
+    console.print(f"Build mode: {config.fuzzing.build.mode}; output under {escape(scratch)}")
+    if not await builder.prepare(scratch):
+        console.print("[bold red]The build recipe failed:[/]")
+        console.print(escape(builder.prepare_error), markup=False, highlight=False)
+        console.print("Fix fuzzing.build.setup_commands and rerun --test-build.")
+        return 4
+    if config.fuzzing.build.mode == 'recipe':
+        console.print(f"[green]Recipe OK[/] (build tree: {escape(builder.source_root)})")
+    if not harnesses:
+        console.print(
+            "No LLVMFuzzerTestOneInput harness found in the repository. Give one "
+            "to try: --test-build path/to/harness.c (during a scan the model "
+            "writes harnesses and builds them the same way).")
+        return 0
+
+    failures = 0
+    for name, path, language in harnesses[:30]:
+        work_dir = os.path.join(scratch, re.sub(r'[^A-Za-z0-9_.-]+', '_', name))
+        caps.sandbox.make_writable_dir(work_dir)
+        result = await builder.build(work_dir, path, language, sources=[])
+        if result.ok:
+            console.print(f"[green]OK  [/] {escape(name)} -> {escape(result.binary)}",
+                          soft_wrap=True)
+            console.print(f"      try it: cd {escape(work_dir)} && ./fuzzer -runs=10000",
+                          highlight=False, soft_wrap=True)
+        else:
+            failures += 1
+            errors = [line for line in result.output.splitlines()
+                      if re.search(r'\berror\b|undefined reference|undefined symbol', line)]
+            console.print(f"[bold red]FAIL[/] {escape(name)}  (build script: "
+                          f"{escape(result.script or '?')})")
+            for line in (errors or result.output.splitlines()[-5:])[:6]:
+                console.print(f"      {line}", markup=False, highlight=False)
+    if len(harnesses) > 30:
+        console.print(f"(only the first 30 of {len(harnesses)} harnesses were tried)")
+    if failures:
+        console.print(
+            f"[bold red]{failures} of {min(len(harnesses), 30)} harness(es) did not build.[/] "
+            + ("Auto mode compiles single files and cannot run the project's "
+               "build system: write a fuzzing.build recipe (README 'Fuzz builds')."
+               if config.fuzzing.build.mode == 'auto' else
+               "Check fuzzing.build.link_args and include_dirs against the "
+               "errors above."))
+        return 4
+    console.print("[bold green]Every harness built.")
+    return 0
+
+
 # ─── CLI entry ───────────────────────────────────────────────
 
 EXIT_CODES_HELP = """\
@@ -1294,6 +1381,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         '--check', action='store_true',
         help='Preflight only: verify the model endpoint(s) and the fuzzing '
              'toolchain, print what the scan would use, and exit.'
+    )
+    mode.add_argument(
+        '--test-build', nargs='?', const='', default=None, metavar='HARNESS',
+        help='Try the fuzz build only: run the fuzzing.build recipe, then '
+             'build HARNESS (a file defining LLVMFuzzerTestOneInput) or, '
+             'without it, every such harness in the repository, and show '
+             'what failed. No model needed.'
     )
     mode.add_argument(
         '--resume', action='store_true',
@@ -1381,6 +1475,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.check:
         return asyncio.run(run_check(config, no_fuzz=args.no_fuzz))
+    if args.test_build is not None:
+        return asyncio.run(run_test_build(config, args.test_build))
 
     # SIGINT and SIGTERM (systemd stop) cancel the scan task; run_scan
     # then stops the fuzzers, writes an interim report and returns 130.

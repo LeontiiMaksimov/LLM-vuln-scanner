@@ -45,6 +45,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -241,6 +242,22 @@ def fetch_report(db: sqlite3.Connection) -> list[dict]:
     return entries
 
 
+def _unbuilt_targets(db: sqlite3.Connection) -> list[dict]:
+    """Fuzz targets that never built, with the compiler's first error."""
+    rows = db.execute(
+        "SELECT name, kind, source_path, work_dir, error_message FROM fuzz_targets "
+        "WHERE status = 'build_failed' ORDER BY kind, name").fetchall()
+    out = []
+    for name, kind, source_path, work_dir, error in rows:
+        lines = (error or '').splitlines()
+        first = next((l for l in lines if re.search(
+            r'\berror\b|undefined reference|undefined symbol|failed', l)), lines[-1] if lines else '')
+        out.append({'name': name, 'kind': kind, 'source_path': source_path,
+                    'build_script': os.path.join(work_dir or '', 'build.sh'),
+                    'first_error': first.strip()[:300]})
+    return out
+
+
 def _discarded_crashes(db: sqlite3.Connection) -> list[dict]:
     """Crashes the fuzzing lane saw and decided not to report, with why."""
     return [
@@ -293,6 +310,7 @@ def scan_overview(db: sqlite3.Connection) -> dict:
         'fuzz_executions': int(fuzz[1]),
         'crashes_reproduced': count(
             "SELECT COUNT(*) FROM fuzz_crashes WHERE status = 'reproduced'"),
+        'unbuilt_targets': _unbuilt_targets(db),
         'crashes_discarded': count(
             "SELECT COUNT(*) FROM fuzz_crashes WHERE status IN "
             "('harness_fault', 'flaky', 'ignored')"),
@@ -991,6 +1009,19 @@ def build_html(entries: list[dict], overview: dict, discarded: list[dict],
         + '<br>'.join(e(bit) for bit in status_bits) + '</div>')
 
     appendix = ''
+    unbuilt = overview.get('unbuilt_targets') or []
+    if unbuilt:
+        rows = "".join(
+            f'<tr><td>{e(t["name"])}</td><td>{e(t["kind"])}</td>'
+            f'<td><code>{e(t["first_error"])}</code></td>'
+            f'<td><code>{e(t["build_script"])}</code></td></tr>' for t in unbuilt)
+        appendix += (
+            f'<details><summary>Fuzz targets that did not build ({len(unbuilt)}): '
+            f'their code was not fuzzed</summary><p>Rerun the build alone with '
+            f'<code>--test-build</code>; real projects usually need a '
+            f'<code>fuzzing.build</code> recipe (README "Fuzz builds").</p>'
+            f'<table><tr><th>Target</th><th>Kind</th><th>First error</th>'
+            f'<th>Build script</th></tr>{rows}</table></details>')
     if discarded:
         rows = "".join(
             f'<tr><td>{e(c["status"])}</td><td>{e(c.get("target_name"))}</td>'
@@ -998,7 +1029,7 @@ def build_html(entries: list[dict], overview: dict, discarded: list[dict],
             f'<td>{e(c.get("repro_successes"))}/{e(c.get("repro_runs"))}</td>'
             f'<td>{e((c.get("triage_reasoning") or "")[:300])}</td></tr>'
             for c in discarded)
-        appendix = (
+        appendix += (
             f'<details><summary>Crashes seen but not reported ({len(discarded)}): '
             f'harness faults, flaky inputs, timeouts/OOMs</summary>'
             f'<table><tr><th>Why</th><th>Fuzz target</th><th>Sanitizer summary</th>'
