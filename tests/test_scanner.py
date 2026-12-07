@@ -118,6 +118,8 @@ class TestSchema(unittest.TestCase):
             'sast_findings', 'llm_findings', 'scan_checkpoints', 'scan_runs',
             # added in schema v2
             'fuzz_targets', 'fuzz_crashes', 'variant_tasks',
+            # per-lens resume of a function's analysis
+            'function_lens_progress',
         }
         self.assertEqual(tables, expected)
 
