@@ -226,9 +226,13 @@ The console shows the current phase, then one progress line a minute
 ```
 Progress [analysis] | functions 412/3155, groups 37/2557 | raw findings (before
 merging): 1 reproduced crash, 0 executed check, 6 judge-confirmed, 19 unverified
-| fuzz: 6/14 targets active, 48,210,333 execs | model: 2,906 calls, 3 failed |
-96 items/h, LLM lane ETA ~59.0 h
+| fuzz: 6/14 targets active, 48,210,333 execs in finished slices | model: 2,906
+calls, 3 failed | 96 items/h, LLM lane ETA ~59.0 h | elapsed 1.2h
 ```
+
+(Fuzzing executions are counted when a slice ends, so that number only
+moves at slice boundaries; `elapsed` is wall-clock and always advances,
+so a long slice does not look stuck.)
 
 A reproduced crash is printed at once as a block between `====` lines
 with a copy-pasteable reproduce command and the path of its
@@ -236,7 +240,8 @@ with a copy-pasteable reproduce command and the path of its
 numbers are written as JSON to `<workdir>/status.json` (or
 `--status-file PATH`): `status`, `phase`, `pass_name`, `progress`
 (functions/groups done and total, findings by tier, fuzz targets,
-executions, model calls and failures, rate, ETA), `findings_by_evidence`,
+executions, model calls and failures, rate, ETA, elapsed seconds),
+`findings_by_evidence`,
 `fuzz`, `report` and `error`. The full log is in `<workdir>/scanner.log`.
 
 Reports appear in `<workdir>/reports/` as `<project>_latest.html`,
