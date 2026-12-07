@@ -272,6 +272,18 @@ class TestOpenAICompatBackend(unittest.TestCase):
                 backend.resolve_model()
             self.assertIn("'a'", str(ctx.exception))
 
+    def test_ollama_untagged_model_name_means_latest(self):
+        # `ollama run gemma3` works; preflight said "not pulled" because
+        # /api/tags lists it as gemma3:latest.
+        from scanner.llm_backends import check_endpoint
+        with FakeLLMServer(models=("gemma3:latest", "qwen3:32b")) as server:
+            base = dict(backend="ollama", host=f"http://127.0.0.1:{server.port}")
+            errors, _ = check_endpoint(llm_config(server, model="gemma3", **base))
+            self.assertEqual(errors, [])
+            errors, _ = check_endpoint(llm_config(server, model="qwen3", **base))
+            self.assertEqual(len(errors), 1)
+            self.assertIn("not pulled", errors[0])
+
     def test_json_mode_degrades_once_and_is_remembered(self):
         from scanner.llm_backends import create_backend
         with FakeLLMServer(lambda r: '{"findings": []}',

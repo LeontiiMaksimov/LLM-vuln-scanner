@@ -179,6 +179,12 @@ class LLMBackend:
 
 # ─── Ollama ──────────────────────────────────────────────────
 
+def ollama_model_pulled(model: str, available) -> bool:
+    """Ollama runs "gemma3" as "gemma3:latest", and lists it that way."""
+    names = set(available)
+    return model in names or (':' not in model and f"{model}:latest" in names)
+
+
 class OllamaBackend(LLMBackend):
     name = "ollama"
     per_request_context = True
@@ -295,7 +301,7 @@ class OllamaBackend(LLMBackend):
 
     def resolve_model(self) -> str:
         available = self.list_models()
-        if self.model not in available:
+        if not ollama_model_pulled(self.model, available):
             raise BackendError(
                 f"Ollama model {self.model!r} is not pulled. "
                 f"Run: ollama pull {self.model}. Available: {sorted(available)}"
@@ -687,7 +693,7 @@ def check_endpoint(config: LLMConfig) -> tuple[list[str], list[str]]:
             )
             return errors, warnings
         available = {m.get('name', '') for m in data.get('models', [])}
-        if config.model not in available:
+        if not ollama_model_pulled(config.model, available):
             errors.append(
                 f"Ollama model {config.model!r} not pulled. "
                 f"Run: ollama pull {config.model}. "
