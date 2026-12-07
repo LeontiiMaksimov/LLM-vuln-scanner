@@ -701,6 +701,53 @@ class TestFuzzingScan(EndToEndCase):
         self.assertFalse(os.path.exists(os.path.join(self.repo, "config.h")),
                          "the configure step ran in a copy")
 
+    def test_auto_mode_compiles_each_project_file_once_per_scan(self):
+        """
+        Every i2pd harness needs the same few dozen C++ files at 20-40 s
+        each; compiled one after another, per target, one closure round
+        outran the 300 s build timeout. Project objects are compiled in
+        parallel into a cache that all targets share.
+        """
+        shutil.rmtree(self.repo)
+        files = {
+            "include/lib.h": "int one(int);\nint two(int);\nint three(int);\n",
+            "src/one.c": "#include \"lib.h\"\nint one(int x) { return two(x) + 1; }\n",
+            "src/two.c": "#include \"lib.h\"\nint two(int x) { return three(x) * 2; }\n",
+            "src/three.c": "int three(int x) { return x - 3; }\n",
+        }
+        for name, call in (("a", "one"), ("b", "two")):
+            files[f"fuzz/{name}_fuzz.c"] = (
+                "#include <stdint.h>\n#include <stddef.h>\n#include \"lib.h\"\n"
+                "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)\n"
+                f"{{ return {call}((int)n) == 7; }}\n")
+        for name, text in files.items():
+            path = os.path.join(self.repo, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        for root, dirs, names in os.walk(self.repo):
+            os.chmod(root, 0o755)
+        config = self.make_config(fuzzing={"build": {"mode": "auto"}})
+        self.require_toolchain(config)
+        code = asyncio.run(scanner_main.run_test_build(config))
+        console = scanner_main.console.file.getvalue()
+        self.assertEqual(code, 0, console[-3000:])
+        self.assertIn("OK   fuzz/a_fuzz.c", console)
+        self.assertIn("OK   fuzz/b_fuzz.c", console)
+        cache = os.path.join(config.fuzzing.scratch_dir, "objcache")
+        objects = sorted(os.listdir(cache))
+        # one.c, two.c, three.c: once each, though b needs two of them too.
+        self.assertEqual(sorted(o.split("_", 1)[1] for o in objects),
+                         ["one.c.o", "three.c.o", "two.c.o"], objects)
+        scripts = []
+        for root, dirs, names in os.walk(config.fuzzing.scratch_dir):
+            scripts += [os.path.join(root, n) for n in names if n == "build.sh"]
+        self.assertEqual(len(scripts), 2)
+        with open(scripts[0]) as f:
+            script = f.read()
+        self.assertIn("wait", script)
+        self.assertIn(cache, script)
+
     def test_recipe_build_links_harnesses_against_the_projects_own_build(self):
         """build.mode recipe: `make` in a copy of the repo, then link."""
         self.server.stop()

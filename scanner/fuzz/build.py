@@ -70,6 +70,8 @@ COMMON_FLAGS = ["-g", "-O1", "-fno-omit-frame-pointer",
                 "-fno-optimize-sibling-calls"]
 
 MAX_CLOSURE_ROUNDS = 12
+# Project files an auto-mode build.sh compiles at once.
+PARALLEL_COMPILES = max(1, min(os.cpu_count() or 1, 8))
 MAX_SOURCES = 60
 
 _UNDEFINED_SYMBOL = re.compile(
@@ -110,6 +112,7 @@ class Builder:
         self.cxx = shutil.which(self.cfg.cxx) or self.cfg.cxx
         self._header_index: Optional[dict[str, list[str]]] = None
         self._source_texts: Optional[dict[str, str]] = None
+        self._newest_header: Optional[int] = None
         self._prepared = False
         self.prepare_error = ""
         # Recipe mode: where setup commands may leave finished fuzzers
@@ -479,9 +482,13 @@ class Builder:
         script = self._write_script(work_dir, harness_path, language,
                                     sources, include_dirs)
         self.sandbox.give(work_dir)
+        cache = self.object_cache_dir()
+        if cache:
+            self.sandbox.make_writable_dir(cache)
         run = await self.sandbox.run(
             ["sh", script],
             cwd=work_dir,
+            rw_paths=(cache,) if cache else (),
             timeout=self.cfg.compile_timeout_seconds,
             address_space_mb=self.config.sandbox.build_memory_limit_mb,
         )
@@ -521,18 +528,44 @@ class Builder:
         for source in sources:
             units.append((os.path.join(root, source),
                           source.lower().endswith(CPP_EXTENSIONS), True))
+        cache = self.object_cache_dir()
+        if cache:
+            lines.append(f"mkdir -p {shlex.quote(cache)}")
+        project_objects: list[str] = []
+        jobs = 0
         for index, (path, cpp, is_project) in enumerate(units):
-            obj = f"obj/{index}_{re.sub(r'[^A-Za-z0-9_.-]', '_', os.path.basename(path))}.o"
-            command = [self.cxx if cpp else self.cc, *self.compile_flags(cpp), *includes]
+            safe = re.sub(r'[^A-Za-z0-9_.-]', '_', os.path.basename(path))
+            command = [self.cxx if cpp else self.cc, *self.compile_flags(cpp)]
             if is_project and self._defines_main(os.path.relpath(path, root)):
                 # libFuzzer provides main(); the project's own must not clash.
-                command.append(f"-Dmain=scanner_renamed_main_{index}")
-            command += ["-c", path, "-o", obj]
+                ident = re.sub(r'\W', '_', os.path.relpath(path, root))
+                command.append(f"-Dmain=scanner_renamed_main_{ident}")
+            obj = f"obj/{index}_{safe}.o"
+            if is_project and cache:
+                obj = os.path.join(cache, f"{self._object_key(command, path)}_{safe}.o")
+            command += [*includes, "-c", path, "-o", obj]
             line = " ".join(shlex.quote(part) for part in command)
-            # The harness is always compiled; a project object left by an
-            # earlier closure round (or run of this script) is reused.
-            lines.append(f"test -f {obj} || {line}" if is_project else line)
+            if not is_project:
+                # The harness is always compiled.
+                lines.append(line)
+            else:
+                # A project object compiled before (an earlier closure
+                # round, another target, an earlier run of this script)
+                # is reused. The rest compile in parallel, nproc at a
+                # time: C++ projects otherwise outran the build timeout.
+                lines.append(f"test -f {shlex.quote(obj)} || {line} &")
+                project_objects.append(obj)
+                jobs += 1
+                if jobs % PARALLEL_COMPILES == 0:
+                    lines.append("wait")
             objects.append(obj)
+        if project_objects:
+            lines.append("wait")
+            # A failed compile leaves no object (clang removes it).
+            lines.append(
+                "for o in " + " ".join(shlex.quote(o) for o in project_objects)
+                + '; do test -f "$o" || { echo "error: $o was not built" >&2; '
+                  "exit 1; }; done")
 
         link = [self.cxx if any_cpp else self.cc, *self.link_flags(), *objects]
         # Recipe mode: the project's own libraries. Auto mode: system
@@ -549,6 +582,51 @@ class Builder:
         with open(script, "w") as f:
             f.write("\n".join(lines) + "\n")
         return script
+
+    # ── Shared object cache (auto mode) ──────────────────────
+
+    def object_cache_dir(self) -> str:
+        """
+        Where auto mode keeps compiled project objects, shared by every
+        target of the scan: each i2pd harness needs the same few dozen
+        C++ files, at 20-40 s each with sanitizers.
+        """
+        if self.cfg.mode != "auto" or not self.config.scratch_dir:
+            return ""
+        return os.path.join(os.path.abspath(self.config.scratch_dir), "objcache")
+
+    def _object_key(self, command: list[str], path: str) -> str:
+        """
+        Identity of a project object: compiler and flags, the source and
+        its size and mtime, and the newest header in the tree (a header
+        edit between --resume runs invalidates everything). Include
+        directories are left out on purpose: the closure adds them round
+        by round, and a file that compiled with fewer of them compiles
+        the same with more.
+        """
+        try:
+            st = os.stat(path)
+            stamp = f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            stamp = "missing"
+        text = "\0".join([*command, os.path.abspath(path), stamp,
+                          str(self._header_stamp())])
+        return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+    def _header_stamp(self) -> int:
+        if self._newest_header is None:
+            newest = 0
+            for directory, dirs, files in os.walk(self.source_root):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for name in files:
+                    if name.lower().endswith(_HEADER_EXTENSIONS):
+                        try:
+                            newest = max(newest, os.stat(
+                                os.path.join(directory, name)).st_mtime_ns)
+                        except OSError:
+                            pass
+            self._newest_header = newest
+        return self._newest_header
 
     # ── Repository lookups for the closure ───────────────────
 
