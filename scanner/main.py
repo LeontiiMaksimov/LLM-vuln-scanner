@@ -43,6 +43,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
 import sqlite3
 import sys
@@ -254,6 +255,75 @@ class ReportDaemon(_Periodic):
 
 
 # ─── Pieces of the scan ──────────────────────────────────────
+
+def _database_populated(db_path: str) -> bool:
+    if db_path == ':memory:' or not os.path.isfile(db_path):
+        return False
+    try:
+        probe = sqlite3.connect(db_path)
+        try:
+            return probe.execute("SELECT COUNT(*) FROM files").fetchone()[0] > 0
+        finally:
+            probe.close()
+    except sqlite3.Error:
+        return False
+
+
+def _latest_snapshot(snapshot_dir: str) -> Optional[Path]:
+    try:
+        snapshots = sorted(Path(snapshot_dir).glob("scan_*.db"))
+    except OSError:
+        return None
+    for snapshot in reversed(snapshots):
+        if _database_populated(str(snapshot)):
+            return snapshot
+    return None
+
+
+def _restore_from_snapshot(db_path: str, snapshot_dir: str) -> bool:
+    """
+    --resume with no usable live database (the default config keeps it
+    on /dev/shm, which a reboot empties): continue from the newest
+    snapshot instead of silently starting over. Returns True if restored.
+    """
+    if db_path == ':memory:' or _database_populated(db_path):
+        return False
+    snapshot = _latest_snapshot(snapshot_dir)
+    if snapshot is None:
+        return False
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ('', '-wal', '-shm'):
+        if os.path.exists(db_path + suffix):
+            os.remove(db_path + suffix)
+    shutil.copyfile(snapshot, db_path)
+    logger.warning(
+        "--resume: no live database at %s; restored the latest snapshot %s "
+        "(progress after it is redone).", db_path, snapshot)
+    return True
+
+
+def _protect_previous_snapshots(db_path: str, snapshot_dir: str) -> None:
+    """
+    A new scan prunes the snapshot directory down to its own latest 20
+    within a couple of hours. If the live database of an earlier scan is
+    gone (tmpfs after a reboot), its snapshots are all that is left of it:
+    keep the newest under a name the pruning does not touch.
+    """
+    if _database_populated(db_path):
+        return          # _archive_previous_database keeps that one
+    snapshot = _latest_snapshot(snapshot_dir)
+    if snapshot is None:
+        return
+    kept = snapshot.with_name(f"previous-{snapshot.name}")
+    try:
+        os.replace(snapshot, kept)
+    except OSError:
+        return
+    logger.warning(
+        "Starting a new scan; the latest snapshot of the previous one was "
+        "kept as %s. (To continue that scan instead, stop now and rerun "
+        "with --resume after renaming it back to %s.)", kept, snapshot.name)
+
 
 def _archive_previous_database(db_path: str) -> None:
     """
@@ -523,7 +593,10 @@ async def run_scan(
             return 4
 
     # ─── Initialize database ─────────────────────────────────
-    if not resume and allowed_passes is None and not fuzz_only:
+    if resume or fuzz_only:
+        _restore_from_snapshot(config.database.path, config.database.snapshot_dir)
+    elif allowed_passes is None:
+        _protect_previous_snapshots(config.database.path, config.database.snapshot_dir)
         _archive_previous_database(config.database.path)
     db = open_db(config.database.path)
 

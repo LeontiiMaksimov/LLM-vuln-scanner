@@ -1708,6 +1708,41 @@ class TestCommandLine(unittest.TestCase):
         archived = [n for n in os.listdir(directory) if n.startswith("scan.db.prev-")]
         self.assertEqual(len(archived), 1)
 
+    def test_resume_after_losing_the_tmpfs_database_restores_the_snapshot(self):
+        from scanner.db import snapshot_database
+        from scanner.main import (
+            _protect_previous_snapshots, _restore_from_snapshot)
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        live, snapshots = os.path.join(directory, "shm", "scan.db"), os.path.join(directory, "snap")
+        os.makedirs(os.path.dirname(live))
+        db = sqlite3.connect(live)
+        db.executescript(SCHEMA.read_text())
+        db.execute("INSERT INTO files (path, language, loc, content_hash) "
+                   "VALUES ('a.c', 'c', 1, 'h')")
+        db.commit()
+        db.close()
+        self.assertTrue(snapshot_database(live, snapshots))
+        os.remove(live)                      # the reboot
+
+        # A new scan keeps the old scan's snapshot out of reach of pruning.
+        with self.assertLogs("scanner", level="WARNING"):
+            _protect_previous_snapshots(live, snapshots)
+        kept = os.listdir(snapshots)
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0].startswith("previous-scan_"), kept)
+
+        # --resume picks up the newest snapshot.
+        os.replace(os.path.join(snapshots, kept[0]),
+                   os.path.join(snapshots, kept[0][len("previous-"):]))
+        with self.assertLogs("scanner", level="WARNING"):
+            self.assertTrue(_restore_from_snapshot(live, snapshots))
+        restored = sqlite3.connect(live)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+        # A live database is never overwritten by a snapshot.
+        self.assertFalse(_restore_from_snapshot(live, snapshots))
+
     def test_empty_database_is_left_alone(self):
         from scanner.main import _archive_previous_database
         directory = tempfile.mkdtemp()
