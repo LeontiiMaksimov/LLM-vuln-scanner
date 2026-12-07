@@ -1,0 +1,469 @@
+"""
+build.py - Compile a fuzz harness and link it against the target.
+
+Linking a harness against real project code is the hard part of fuzzing
+anything, and no automatic scheme handles every project. Two modes:
+
+AUTO (default) - no project build system involved
+    Each needed source file is compiled on its own with the sanitizers
+    and linked with the harness. Which files are "needed" is discovered:
+      * the file containing the target function
+      * files the model listed as extra_sources
+      * for every "undefined reference to X" from the linker, the file
+        that defines X (looked up in the functions table from Pass 2)
+      * for every "'foo.h' file not found", the directory that makes
+        that include resolve
+    and the build is retried until it links or stops making progress.
+
+    This works when the code compiles with plain `clang -I...`: small
+    and medium C libraries, self-contained parsers. It does NOT work
+    when the build needs generated headers (config.h), feature macros
+    from ./configure, special flags, or external libraries. Add what is
+    missing via fuzzing.build.cflags / include_dirs, or use:
+
+RECIPE - you supply the project build
+    `setup_commands` run once (in a copy of the repository by default),
+    with CC/CXX/CFLAGS/CXXFLAGS/LIB_FUZZING_ENGINE exported the way
+    OSS-Fuzz does, and must leave sanitizer-instrumented libraries or
+    objects behind. Every harness is then compiled alone and linked
+    against `link_args`.
+
+Either way the build is written to <work_dir>/build.sh first and that
+script is what runs - so the exact, re-runnable build of every fuzz
+target is on disk next to it, and is what a crash report points to.
+"""
+
+from __future__ import annotations
+import asyncio
+import hashlib
+import logging
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Optional
+
+from scanner.config import FuzzingConfig
+from scanner.fuzz.harness import CPP_EXTENSIONS, SOURCE_EXTENSIONS, included_sources
+from scanner.fuzz.sandbox import Sandbox
+
+
+logger = logging.getLogger(__name__)
+
+# UBSan checks that abort the run. The rest of -fsanitize=undefined
+# stays in report-and-continue mode: signed overflow or an odd shift
+# early in a parser is worth a line in the log, but must not stop every
+# execution there and hide the memory-safety bug behind it.
+FATAL_UBSAN_CHECKS = "bounds,vla-bound,integer-divide-by-zero,unreachable,builtin"
+
+COMMON_FLAGS = ["-g", "-O1", "-fno-omit-frame-pointer",
+                "-fno-optimize-sibling-calls"]
+
+MAX_CLOSURE_ROUNDS = 8
+MAX_SOURCES = 60
+
+_UNDEFINED_SYMBOL = re.compile(
+    r"undefined (?:reference to|symbol:?)\s+[`']?([^'`\n]+?)'?\s*$", re.MULTILINE)
+_MISSING_HEADER = re.compile(
+    r"fatal error: '([^']+)' file not found")
+_HEADER_EXTENSIONS = ('.h', '.hpp', '.hh', '.hxx', '.inc', '.def')
+
+
+@dataclass
+class BuildResult:
+    ok: bool
+    binary: str = ""
+    script: str = ""                 # path of build.sh
+    output: str = ""                 # compiler/linker output of the last attempt
+    sources: list[str] = field(default_factory=list)       # root-relative
+    include_dirs: list[str] = field(default_factory=list)  # root-relative
+
+
+class Builder:
+    def __init__(
+        self,
+        config: FuzzingConfig,
+        sandbox: Sandbox,
+        repo_root: str,
+        db: sqlite3.Connection,
+    ):
+        self.config = config
+        self.cfg = config.build
+        self.sandbox = sandbox
+        self.repo_root = repo_root
+        self.db = db
+        # Where sources are compiled from: the repository itself, or the
+        # build copy once prepare() has made one (recipe mode).
+        self.source_root = repo_root
+        self.cc = shutil.which(self.cfg.cc) or self.cfg.cc
+        self.cxx = shutil.which(self.cfg.cxx) or self.cfg.cxx
+        self._header_index: Optional[dict[str, list[str]]] = None
+        self._prepared = False
+        self.prepare_error = ""
+
+    # ── Flags ────────────────────────────────────────────────
+
+    @property
+    def sanitizer_list(self) -> str:
+        return ",".join(self.cfg.sanitizers)
+
+    def compile_flags(self, cpp: bool) -> list[str]:
+        flags = COMMON_FLAGS + [f"-fsanitize=fuzzer-no-link,{self.sanitizer_list}"]
+        if "undefined" in self.cfg.sanitizers:
+            flags.append(f"-fno-sanitize-recover={FATAL_UBSAN_CHECKS}")
+        flags += self.cfg.cflags
+        if cpp:
+            flags += self.cfg.cxxflags
+        return flags
+
+    def link_flags(self) -> list[str]:
+        return COMMON_FLAGS + [f"-fsanitize=fuzzer,{self.sanitizer_list}"]
+
+    def target_roots(self) -> list[str]:
+        """Directories whose files count as code under test."""
+        roots = [self.repo_root]
+        if self.source_root != self.repo_root:
+            roots.append(self.source_root)
+        return roots
+
+    def describe_for_prompt(self) -> dict:
+        """What the harness writer is told about the build."""
+        info = {
+            "mode": self.cfg.mode,
+            "compiler": f"clang -fsanitize=fuzzer,{self.sanitizer_list} "
+                        + " ".join(self.cfg.cflags),
+            "include_dirs": list(self.cfg.include_dirs),
+        }
+        info["linked_with"] = list(self.cfg.link_args)
+        if self.cfg.mode != "recipe":
+            info["project_sources"] = self._project_sources(limit=150)
+        return info
+
+    def _project_sources(self, limit: int) -> list[str]:
+        rows = self.db.execute(
+            "SELECT path FROM files WHERE language IN ('c', 'cpp') "
+            "AND is_test = 0 AND is_generated = 0 ORDER BY path"
+        ).fetchall()
+        return [r[0] for r in rows
+                if r[0].lower().endswith(SOURCE_EXTENSIONS)][:limit]
+
+    # ── Recipe mode: one-time project build ──────────────────
+
+    async def prepare(self, scratch_dir: str) -> bool:
+        """
+        Recipe mode: copy the repository (unless copy_repo is off) and
+        run the setup commands once. A stamp file makes this a no-op on
+        a resumed scan with unchanged commands. Returns False (with
+        prepare_error set) if a command fails.
+        """
+        if self._prepared or self.cfg.mode != "recipe":
+            self._prepared = True
+            return True
+
+        tree = self.repo_root
+        if self.cfg.copy_repo:
+            tree = os.path.join(scratch_dir, "build-tree")
+        stamp = os.path.join(scratch_dir, ".recipe-stamp")
+        fingerprint = hashlib.sha256(
+            "\n".join(self.cfg.setup_commands + self.cfg.cflags
+                      + self.cfg.cxxflags + self.cfg.sanitizers).encode()
+        ).hexdigest()
+
+        self.source_root = tree
+        if os.path.isfile(stamp) and _read(stamp).strip() == fingerprint \
+                and os.path.isdir(tree):
+            logger.info("Fuzz build recipe already applied (%s)", tree)
+            self._prepared = True
+            return True
+
+        if self.cfg.copy_repo:
+            logger.info("Fuzz build: copying repository to %s", tree)
+            await asyncio.to_thread(_copy_tree, self.repo_root, tree)
+            await asyncio.to_thread(self.sandbox.give, tree)
+
+        env = self._recipe_environment()
+        for command in self.cfg.setup_commands:
+            logger.info("Fuzz build: running setup command: %s", command)
+            result = await self.sandbox.run(
+                ["bash", "-c", command],
+                cwd=tree,
+                rw_paths=(tree,),
+                timeout=self.cfg.setup_timeout_seconds,
+                address_space_mb=self.config.sandbox.build_memory_limit_mb,
+                env=env,
+            )
+            if not result.ok:
+                self.prepare_error = (
+                    f"fuzzing.build.setup_commands failed "
+                    f"({'timed out' if result.timed_out else 'exit ' + str(result.returncode)}): "
+                    f"{command}\n{result.output[-3000:]}"
+                )
+                return False
+        with open(stamp, "w") as f:
+            f.write(fingerprint)
+        self._prepared = True
+        return True
+
+    def _recipe_environment(self) -> dict:
+        """CC/CFLAGS/... exported to setup commands, OSS-Fuzz style."""
+        cflags = " ".join(self.compile_flags(cpp=False))
+        cxxflags = " ".join(self.compile_flags(cpp=True))
+        return {
+            "CC": self.cc, "CXX": self.cxx,
+            "CFLAGS": cflags, "CXXFLAGS": cxxflags,
+            "FUZZ_CFLAGS": cflags, "FUZZ_CXXFLAGS": cxxflags,
+            "LIB_FUZZING_ENGINE": "-fsanitize=fuzzer",
+            "SRC": self.source_root,
+        }
+
+    # ── Building one harness ─────────────────────────────────
+
+    async def build(
+        self,
+        work_dir: str,
+        harness_path: str,
+        language: str,
+        sources: list[str],
+    ) -> BuildResult:
+        """
+        Build <work_dir>/fuzzer from `harness_path` plus `sources`
+        (paths relative to the source root).
+
+        Sources the harness #includes textually are dropped from the
+        compile list automatically - compiling them again would define
+        everything twice. In auto mode, link and include failures that
+        can be resolved from the repository are resolved and the build
+        retried.
+        """
+        try:
+            with open(harness_path, 'r', encoding='utf-8', errors='replace') as f:
+                harness_text = f.read()
+        except OSError as e:
+            return BuildResult(False, output=f"cannot read harness: {e}")
+
+        harness_dir = os.path.dirname(harness_path)
+        textual = set()
+        for include in included_sources(harness_text):
+            for base in (self.source_root, harness_dir):
+                candidate = os.path.normpath(os.path.join(base, include))
+                if os.path.isfile(candidate):
+                    textual.add(os.path.relpath(candidate, self.source_root))
+                    break
+
+        wanted = list(dict.fromkeys(
+            [*sources, *self.cfg.extra_sources]))
+        compile_list = [
+            s for s in wanted
+            if s not in textual and os.path.isfile(os.path.join(self.source_root, s))
+            and os.path.realpath(os.path.join(self.source_root, s))
+            != os.path.realpath(harness_path)
+        ]
+        missing = [s for s in wanted if not os.path.isfile(
+            os.path.join(self.source_root, s))]
+
+        include_dirs = self._initial_include_dirs(compile_list, textual, harness_path)
+        result = BuildResult(False)
+        for _ in range(MAX_CLOSURE_ROUNDS):
+            result = await self._run_build(
+                work_dir, harness_path, language, compile_list, include_dirs)
+            if result.ok or self.cfg.mode != "auto":
+                break
+            progressed = False
+            for header in _MISSING_HEADER.findall(result.output):
+                directory = self._dir_for_header(header)
+                if directory is not None and directory not in include_dirs:
+                    include_dirs.append(directory)
+                    progressed = True
+            if not progressed:
+                for symbol in dict.fromkeys(_UNDEFINED_SYMBOL.findall(result.output)):
+                    source = self._source_defining(symbol, compile_list, textual)
+                    if source and source not in compile_list \
+                            and len(compile_list) < MAX_SOURCES:
+                        compile_list.append(source)
+                        progressed = True
+            if not progressed:
+                break
+
+        if missing and not result.ok:
+            result.output = (
+                "note: these listed source files do not exist in the "
+                f"project: {', '.join(missing)}\n" + result.output
+            )
+        return result
+
+    def _initial_include_dirs(self, sources: list[str], textual: set[str],
+                              harness_path: str) -> list[str]:
+        dirs: list[str] = ["."]
+        for configured in self.cfg.include_dirs:
+            if configured not in dirs:
+                dirs.append(configured)
+        for source in [*sources, *textual]:
+            directory = os.path.dirname(source) or "."
+            if directory not in dirs:
+                dirs.append(directory)
+        if os.path.realpath(harness_path).startswith(
+                os.path.realpath(self.source_root) + os.sep):
+            directory = os.path.relpath(os.path.dirname(harness_path), self.source_root)
+            if directory not in dirs:
+                dirs.append(directory)
+        for conventional in ("include", "src", "inc", "lib"):
+            if conventional not in dirs and os.path.isdir(
+                    os.path.join(self.source_root, conventional)):
+                dirs.append(conventional)
+        return dirs
+
+    async def _run_build(self, work_dir: str, harness_path: str, language: str,
+                         sources: list[str], include_dirs: list[str]) -> BuildResult:
+        script = self._write_script(work_dir, harness_path, language,
+                                    sources, include_dirs)
+        self.sandbox.give(work_dir)
+        run = await self.sandbox.run(
+            ["sh", script],
+            cwd=work_dir,
+            timeout=self.cfg.compile_timeout_seconds,
+            address_space_mb=self.config.sandbox.build_memory_limit_mb,
+        )
+        binary = os.path.join(work_dir, "fuzzer")
+        ok = run.ok and os.path.isfile(binary)
+        output = run.output
+        if run.timed_out:
+            output += (f"\nbuild timed out after "
+                       f"{self.cfg.compile_timeout_seconds}s")
+        return BuildResult(ok, binary if ok else "", script, output,
+                           list(sources), list(include_dirs))
+
+    def _write_script(self, work_dir: str, harness_path: str, language: str,
+                      sources: list[str], include_dirs: list[str]) -> str:
+        root = self.source_root
+        any_cpp = language == "cpp" or any(
+            s.lower().endswith(CPP_EXTENSIONS) for s in sources)
+        includes: list[str] = []
+        for directory in include_dirs:
+            includes += ["-I", os.path.normpath(os.path.join(root, directory))]
+
+        lines = [
+            "#!/bin/sh",
+            "# Generated by gemma4-vuln-scanner: rebuilds this fuzz target in the",
+            "# directory this script is in (the harness must be next to it).",
+            f"# Sanitizers: {self.sanitizer_list}. Source root: {root}",
+            "set -e",
+            'cd "$(dirname "$0")"',
+            "mkdir -p obj",
+        ]
+        objects: list[str] = []
+        # A harness inside the work dir is named relatively, so that the
+        # script still works when copied elsewhere together with it.
+        if os.path.dirname(os.path.abspath(harness_path)) == os.path.abspath(work_dir):
+            harness_path = os.path.basename(harness_path)
+        units = [(harness_path, language == "cpp", False)]
+        for source in sources:
+            units.append((os.path.join(root, source),
+                          source.lower().endswith(CPP_EXTENSIONS), True))
+        for index, (path, cpp, is_project) in enumerate(units):
+            obj = f"obj/{index}_{re.sub(r'[^A-Za-z0-9_.-]', '_', os.path.basename(path))}.o"
+            command = [self.cxx if cpp else self.cc, *self.compile_flags(cpp), *includes]
+            if is_project and self._defines_main(os.path.relpath(path, root)):
+                # libFuzzer provides main(); the project's own must not clash.
+                command.append(f"-Dmain=scanner_renamed_main_{index}")
+            command += ["-c", path, "-o", obj]
+            lines.append(" ".join(shlex.quote(part) for part in command))
+            objects.append(obj)
+
+        link = [self.cxx if any_cpp else self.cc, *self.link_flags(), *objects]
+        # Recipe mode: the project's own libraries. Auto mode: system
+        # libraries the project needs (-lz, -lssl, ...).
+        for arg in self.cfg.link_args:
+            candidate = os.path.join(root, arg)
+            link.append(candidate if not arg.startswith("-")
+                        and os.path.exists(candidate) else arg)
+        link += ["-o", "fuzzer"]
+        lines.append(" ".join(shlex.quote(part) for part in link))
+
+        os.makedirs(work_dir, exist_ok=True)
+        script = os.path.join(work_dir, "build.sh")
+        with open(script, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        return script
+
+    # ── Repository lookups for the closure ───────────────────
+
+    def _defines_main(self, rel_path: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM functions f JOIN files fi ON f.file_id = fi.id "
+            "WHERE fi.path = ? AND f.name = 'main' LIMIT 1", (rel_path,)
+        ).fetchone() is not None
+
+    def _source_defining(self, symbol: str, have: list[str],
+                         textual: set[str]) -> Optional[str]:
+        """The project source file that defines an undefined symbol."""
+        # C++: "ns::Class::method(int, char const*)" -> "method"
+        name = re.sub(r'\(.*$', '', symbol).strip()
+        name = name.rsplit('::', 1)[-1].strip()
+        if not re.fullmatch(r'[A-Za-z_~]\w*', name or ''):
+            return None
+        rows = self.db.execute(
+            """
+            SELECT fi.path FROM functions f JOIN files fi ON f.file_id = fi.id
+            WHERE f.name = ? AND fi.language IN ('c', 'cpp')
+              AND fi.is_test = 0 AND fi.is_generated = 0
+            """,
+            (name,),
+        ).fetchall()
+        candidates = [
+            r[0] for r in rows
+            if r[0].lower().endswith(SOURCE_EXTENSIONS)
+            and r[0] not in textual
+            and os.path.isfile(os.path.join(self.source_root, r[0]))
+        ]
+        if not candidates:
+            return None
+        if any(c in have for c in candidates):
+            return None       # already compiled in; the symbol is something else
+        # Prefer the definition nearest to what is already being built.
+        anchors = [os.path.dirname(p) for p in [*have, *textual]] or [""]
+
+        def closeness(path: str) -> int:
+            directory = os.path.dirname(path)
+            return max(len(os.path.commonpath([directory or ".", a or "."]))
+                       if directory and a else 0 for a in anchors)
+
+        return max(sorted(candidates), key=closeness)
+
+    def _dir_for_header(self, header: str) -> Optional[str]:
+        """The include directory that makes `#include "<header>"` resolve."""
+        if self._header_index is None:
+            self._header_index = {}
+            for dirpath, dirnames, filenames in os.walk(self.source_root):
+                dirnames[:] = [d for d in dirnames if d not in ('.git',)]
+                for filename in filenames:
+                    if filename.lower().endswith(_HEADER_EXTENSIONS):
+                        rel = os.path.relpath(
+                            os.path.join(dirpath, filename), self.source_root)
+                        self._header_index.setdefault(filename, []).append(
+                            rel.replace(os.sep, '/'))
+        matches = [
+            path for path in self._header_index.get(os.path.basename(header), [])
+            if path == header or path.endswith('/' + header)
+        ]
+        if not matches:
+            return None
+        best = min(matches, key=len)
+        directory = best[:len(best) - len(header)].rstrip('/')
+        return directory or "."
+
+
+def _read(path: str) -> str:
+    try:
+        with open(path, "r", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _copy_tree(src: str, dst: str) -> None:
+    if os.path.isdir(dst):
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=True,
+                    ignore=shutil.ignore_patterns('.git', '.hg', '.svn'))
