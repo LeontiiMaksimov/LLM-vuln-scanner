@@ -69,10 +69,13 @@ FATAL_UBSAN_CHECKS = "bounds,vla-bound,integer-divide-by-zero,unreachable,builti
 COMMON_FLAGS = ["-g", "-O1", "-fno-omit-frame-pointer",
                 "-fno-optimize-sibling-calls"]
 
-MAX_CLOSURE_ROUNDS = 12
+MAX_CLOSURE_ROUNDS = 16
 # Project files an auto-mode build.sh compiles at once.
 PARALLEL_COMPILES = max(1, min(os.cpu_count() or 1, 8))
-MAX_SOURCES = 60
+# Files the closure may add. i2pd's three hand-written harnesses each
+# need about 90 (libi2pd's singletons reach most of the tree); they took
+# 7 rounds. With the object cache, the size costs time once per scan.
+MAX_SOURCES = 200
 
 _UNDEFINED_SYMBOL = re.compile(
     r"undefined (?:reference to|symbol:?)\s+[`']?([^'`\n]+?)'?\s*$", re.MULTILINE)

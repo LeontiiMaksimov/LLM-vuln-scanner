@@ -776,6 +776,33 @@ class TestFuzzingScan(EndToEndCase):
         self.assertEqual(code, 0, console[-3000:])
         self.assertIn("OK   fuzz/pick_fuzz.c", console)
 
+    def test_auto_mode_closure_reaches_ninety_files(self):
+        """Each i2pd harness needs about 90 project files; the closure
+        stopped at 60."""
+        shutil.rmtree(self.repo)
+        names = [f"f{i}" for i in range(90)]
+        files = {"include/lib.h": "".join(f"int {n}(int);\n" for n in names)}
+        for n in names:
+            files[f"src/{n}.c"] = f"int {n}(int x) {{ return x + 1; }}\n"
+        files["fuzz/many_fuzz.c"] = (
+            "#include <stdint.h>\n#include <stddef.h>\n#include \"lib.h\"\n"
+            "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n)\n"
+            "{ int x = (int)n;\n" + "".join(f"  x = {n}(x);\n" for n in names)
+            + "  return x == 1; }\n")
+        for name, text in files.items():
+            path = os.path.join(self.repo, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        for root, dirs, names_ in os.walk(self.repo):
+            os.chmod(root, 0o755)
+        config = self.make_config(fuzzing={"build": {"mode": "auto"}})
+        self.require_toolchain(config)
+        code = asyncio.run(scanner_main.run_test_build(config))
+        console = scanner_main.console.file.getvalue()
+        self.assertEqual(code, 0, console[-3000:])
+        self.assertIn("OK   fuzz/many_fuzz.c", console)
+
     def test_auto_mode_closure_survives_rounds_that_time_out(self):
         """
         A closure round that compiles more than fits in the build timeout
