@@ -1791,6 +1791,18 @@ class TestCrashDeduplication(unittest.TestCase):
         self.assertEqual([job[0] for job in picked[:4]], ["prepare"] * 4)
         self.assertIsNone(picked[4])
 
+    def test_jobs_that_wait_on_the_model_are_capped(self):
+        self.db.execute("UPDATE fuzz_targets SET status = 'pending'")
+        self.db.execute(
+            "INSERT INTO fuzz_targets (kind, name, language, status) "
+            "VALUES ('generated', 'third', 'c', 'pending')")
+        self.lane.llm = object()            # never called by _pick
+        self.lane._ready.set()
+        cap = self.lane._max_model_jobs
+        picked = [self.lane._pick() for _ in range(cap + 1)]
+        self.assertEqual([job[0] for job in picked[:cap]], ["prepare"] * cap)
+        self.assertIsNone(picked[cap])
+
     def test_leaks_and_hangs_never_reach_the_top_tier(self):
         target_id, _ = next(iter(self.inputs.items()))
         from scanner.fuzz.sanitizer import parse_report

@@ -148,12 +148,15 @@ class FuzzLane:
 
         self._workers: list[asyncio.Task] = []
         self._running: set[int] = set()
-        # Builds of model-written harnesses in progress. They are capped
-        # because each holds model calls (harness writing, compile fixes)
-        # that compete with the LLM lane; a project harness needs no
-        # model and builds whenever a worker is free.
-        self._model_builds: set[int] = set()
-        self._max_model_builds = max(1, min(2, self.cfg.effective_workers))
+        # Jobs that mostly wait for the model: building a model-written
+        # harness (harness writing, compile fixes) and hypothesis seeds.
+        # Capped, because each holds a worker - a core - idle while it
+        # queues behind the LLM lane for the same server slots, and
+        # more of them would only take a larger share of those slots.
+        # A project harness needs no model and builds whenever a worker
+        # is free.
+        self._model_jobs: set[int] = set()
+        self._max_model_jobs = max(1, min(2, self.cfg.effective_workers))
         self._seed_jobs: dict[int, list[int]] = {}      # target id -> finding ids
         # Built targets with crash inputs on disk that were never
         # processed (an interrupted scan, a processing error): each gets
@@ -412,16 +415,18 @@ class FuzzLane:
             return None
         past_deadline = bool(self.deadline and time.time() >= self.deadline)
 
+        model_slot_free = len(self._model_jobs) < self._max_model_jobs
+
         # 1. Hypothesis seeds for an idle, built target: seconds of work
         #    that can confirm a finding outright.
-        for target_id in list(self._seed_jobs):
+        for target_id in list(self._seed_jobs) if model_slot_free else ():
             if target_id in self._running or not self._seed_jobs[target_id]:
                 continue
             status = self.db.execute(
                 "SELECT status FROM fuzz_targets WHERE id = ?", (target_id,)
             ).fetchone()
             if status and status[0] in _BUILT:
-                return self._take("seeds", target_id, peek)
+                return self._take("seeds", target_id, peek, model_job=True)
 
         # 1b. Crash inputs left unprocessed by an earlier run.
         for target_id in sorted(self._artifact_jobs):
@@ -436,21 +441,20 @@ class FuzzLane:
                 # Not built and never going to be: nothing can run them.
                 self._artifact_jobs.discard(target_id)
 
-        # 2. Build something (a model-written harness only if one of its
-        #    build slots is free).
+        # 2. Build something (a model-written harness only if a model job
+        #    slot is free).
         if not past_deadline:
-            model_slot_free = len(self._model_builds) < self._max_model_builds
             for target_id, kind in self.db.execute(
                 "SELECT id, kind FROM fuzz_targets WHERE status = 'pending' "
                 "ORDER BY priority DESC, id"
             ).fetchall():
                 if target_id in self._running:
                     continue
-                model_build = kind != "existing"
-                if model_build and (self.llm is None or self._llm_down
-                                    or not model_slot_free):
+                model_job = kind != "existing"
+                if model_job and (self.llm is None or self._llm_down
+                                  or not model_slot_free):
                     continue
-                return self._take("prepare", target_id, peek, model_build)
+                return self._take("prepare", target_id, peek, model_job)
 
         # 3. Fuzz: never-run targets first, then by priority, then the
         #    one that has had the least time.
@@ -467,11 +471,11 @@ class FuzzLane:
         return None
 
     def _take(self, kind: str, target_id: int, peek: bool,
-              model_build: bool = False) -> tuple[str, int]:
+              model_job: bool = False) -> tuple[str, int]:
         if not peek:
             self._running.add(target_id)
-            if model_build:
-                self._model_builds.add(target_id)
+            if model_job:
+                self._model_jobs.add(target_id)
         return kind, target_id
 
     def _nothing_left(self) -> bool:
@@ -524,7 +528,7 @@ class FuzzLane:
                         error_message=f"{type(e).__name__}: {e}"[:500])
             finally:
                 self._running.discard(target_id)
-                self._model_builds.discard(target_id)
+                self._model_jobs.discard(target_id)
                 self.db.commit()
                 self._wake.set()
 
