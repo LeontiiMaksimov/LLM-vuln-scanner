@@ -11,9 +11,8 @@
 # `--base-url` if it is not on port 8080), or replace the section with
 # the llm section from config.example.yaml.
 #
-# NOT VALIDATED: the scanner's fuzzing lane has never been run against
-# i2pd. The `fuzzing` section at the end is a starting point, not a
-# tested recipe - run `--check`, then watch the first builds in the log.
+# The `fuzzing` section at the end was tested on i2pd (see there). The
+# LLM settings were not: no real model has been run with this config.
 #
 # Why these choices:
 #   - i2pd is pure C++ with heavy crypto + network protocol parsing.
@@ -197,35 +196,41 @@ analysis:
   inline_judge: true
   variant_analysis: true
 
-# ─── Fuzzing lane (UNTESTED on i2pd - see the note at the top) ──
+# ─── Fuzzing lane ────────────────────────────────────────────
+# Tested on i2pd 55adbe6d6766ec86772acddc57fd53d699b32403 (2026-12-06)
+# with clang 18 on Ubuntu 24.04. Packages:
+#   apt install clang-18 libclang-rt-18-dev make libssl-dev zlib1g-dev \
+#       libboost-program-options-dev libboost-json-dev libboost-url-dev \
+#       libboost-system-dev bubblewrap
+# (boost 1.83.0). What was run is described in examples/README-i2pd.txt.
 fuzzing:
   # auto: fuzz if clang + libFuzzer + sanitizers work, else LLM-only.
   enabled: auto
   scratch_dir: /mnt/nvme/scanner/fuzz/i2pd
-  # i2pd has no libFuzzer harnesses in its tree (as far as we know), so
-  # every target is a model-written harness. Message and packet parsers
-  # are the obvious candidates and the risk scoring already favours them.
+  # i2pd ships no libFuzzer harnesses. Every target is either
+  # model-written or one you add: examples/i2pd-harnesses/ has three
+  # (LeaseSet2, RouterInfo, IdentityEx). Copy them into fuzz/ in your
+  # i2pd checkout and they are used like project harnesses.
   max_generated_targets: 20
   slice_seconds: 600
   build:
-    # Auto mode compiles each harness together with the i2pd source
-    # files it turns out to need and links the system libraries below.
-    # Whether i2pd's sources compile cleanly that way has not been tried.
-    mode: auto
-    cxxflags: ["-std=c++17"]
-    include_dirs: [libi2pd, libi2pd_client, i18n]
-    link_args: [-lssl, -lcrypto, -lz, -lboost_filesystem,
-                -lboost_program_options, -lpthread]
-
-    # If auto mode cannot build i2pd's sources, build its static
-    # libraries once with the project's own Makefile and link against
-    # them instead. Adjust the make invocation to your i2pd version:
+    # Recipe mode: i2pd's own Makefile builds its three static libraries
+    # with the sanitizer flags, and every harness is linked against
+    # them. It builds in about 10 minutes on 4 cores.
     #
-    # mode: recipe
-    # setup_commands:
-    #   - make -j"$(nproc)" libi2pd.a libi2pdclient.a libi2pdlang.a CXX="$CXX" CXXFLAGS="$CXXFLAGS"
-    # link_args: [libi2pdclient.a, libi2pd.a, libi2pdlang.a, -lssl, -lcrypto,
-    #             -lz, -lboost_filesystem, -lboost_program_options, -lpthread]
+    # Auto mode (compiling a harness with only the files it needs) does
+    # not work for i2pd. Even IdentityEx::FromBuffer pulls in most of
+    # libi2pd and then libi2pd_client and the daemon, which is more than
+    # the closure's 60-file limit.
+    mode: recipe
+    setup_commands:
+      - make -j"$(nproc)" libi2pd.a libi2pdclient.a libi2pdlang.a CXX="$CXX" CXXFLAGS="$CXXFLAGS"
+    # The Makefile adds -std=c++20 for clang itself; harnesses need it too.
+    cxxflags: ["-std=c++20"]
+    include_dirs: [libi2pd, libi2pd_client, i18n]
+    link_args: [libi2pdclient.a, libi2pd.a, libi2pdlang.a, -lssl, -lcrypto, -lz,
+                -lboost_program_options, -lboost_json, -lboost_url, -lpthread,
+                -latomic]
 
 # ─── Limits ──────────────────────────────────────────────────
 limits:

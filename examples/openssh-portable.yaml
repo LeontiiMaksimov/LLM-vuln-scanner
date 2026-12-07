@@ -1,0 +1,82 @@
+# Fuzzing openssh-portable with its own libFuzzer harnesses
+# (regress/misc/fuzz-harness), built by the project's Makefiles.
+#
+# WHAT WAS RUN (December 2026, one 4-core / 15 GB machine, as root, so
+# builds and fuzzers ran as `nobody` under bubblewrap):
+#   openssh-portable 0b7ebf7749a68badb2ef4f85ee7d645780d9ef2d (2026-12-06)
+#   Ubuntu 24.04: clang-18 1:18.1.3-1ubuntu1, libclang-rt-18-dev,
+#   autoconf 2.71-3, automake 1:1.16.5, libssl-dev 3.0.13-0ubuntu3.16,
+#   zlib1g-dev 1:1.3.dfsg-3.1ubuntu2.3, bubblewrap 0.9.0, cflow 1:1.7-5
+#
+#   apt install clang-18 libclang-rt-18-dev autoconf automake make \
+#       libssl-dev zlib1g-dev bubblewrap cflow
+#
+#   python -m scanner.main --config examples/openssh-portable.yaml \
+#       --target /path/to/openssh-portable --workdir /tmp/scan-openssh \
+#       --test-build                        # recipe + every harness, ~2 min
+#   python -m scanner.main --config examples/openssh-portable.yaml \
+#       --target /path/to/openssh-portable --workdir /tmp/scan-openssh \
+#       --fuzz-only --time-budget 0.6
+#
+# Result: the scanner found 23 harnesses, and the recipe built 18 of them.
+# The other 5 do not build from the upstream fuzz Makefile on Linux at this
+# commit. The failures are upstream, not in the scanner:
+#   agent_fuzz               util.h not found
+#   mux_fuzz                 undefined reference to debug_flag
+#   ssh_client_session_fuzz  TAILQ_FOREACH_SAFE missing
+#   sntrup761_dec/enc_fuzz   'hash.c' file not found
+# A 36-minute --fuzz-only run ran 25 slices, about 2 CPU-hours and 277
+# million executions. No memory-safety crash was found.
+# (sshconfig_fuzz writes each input to a file in /tmp. It reached real
+# coverage only after the scanner gave fuzz targets a private, writable
+# /tmp. Upstream, it also calls fatal() -> _exit() on most bad inputs, so
+# it stays shallow.)
+#
+# Harnesses the model writes (and the four hand-written ones used to
+# check this config) are compiled with include_dirs and linked against
+# link_args. Those are the objects the upstream fuzz Makefile links:
+# libssh.a and libopenbsd-compat.a, plus ssh-pkcs11-client.o and the
+# fuzz directory's ssh-sk-null.o, without which sshkey.c leaves
+# pkcs11_key_free and sshsk_sign undefined.
+
+target:
+  project_name: openssh-portable
+  languages: [c, cpp]
+
+sast:
+  semgrep: {enabled: false}
+
+fuzzing:
+  enabled: true
+  workers: 4
+  slice_seconds: 300
+  build:
+    mode: recipe
+    setup_commands:
+      - autoreconf -fi
+      # The sanitizer flags go in after configure's own probes
+      # (--with-cflags-after), so that the probes do not run as sanitized
+      # programs. The scanner sets ASAN_OPTIONS=detect_leaks=0 for setup
+      # commands. Without that, configure's own small test programs that
+      # leak would fail its checks.
+      - >-
+        ./configure --without-hardening --without-zlib-version-check
+        --with-cflags-after="$CFLAGS" --with-ldflags-after="-g $CFLAGS"
+      - make -j"$(nproc)"
+      # The upstream fuzz Makefile, told to use our compiler and
+      # sanitizers; -k so that one broken harness does not stop the rest.
+      - >-
+        make -k -j"$(nproc)" -C regress/misc/fuzz-harness
+        CC="$CC" CXX="$CXX"
+        CFLAGS="-D_GNU_SOURCE=1 -g -I ../../.. $CFLAGS"
+        FUZZ_FLAGS="-fsanitize=fuzzer,address,undefined"
+        FUZZ_LIBS=
+        LIBS='$(COMMON_OBJS) -lssh -lopenbsd-compat -lcrypto'
+        || true
+      # Fuzzers left in $OUT are used as they are (OSS-Fuzz style); the
+      # scanner matches each to its harness source by name.
+      - for t in regress/misc/fuzz-harness/*_fuzz; do [ -x "$t" ] && cp "$t" "$OUT/"; done; ls "$OUT"
+    include_dirs: [., openbsd-compat]
+    link_args: [ssh-pkcs11-client.o, regress/misc/fuzz-harness/ssh-sk-null.o,
+                libssh.a, openbsd-compat/libopenbsd-compat.a, libssh.a,
+                -lcrypto, -lz]

@@ -72,18 +72,47 @@ Read this before trusting the tool with a week of GPU time.
   small context windows, schema migration from the previous version.
 - Running as root (children drop to `nobody`) and as a normal user.
 
+**Validated on real code** (December 2026, one 4-core / 15 GB machine,
+clang 18; the model was always a scripted fake, see below):
+
+- The fuzzing lane was run against three real projects at named commits:
+  openssh-portable (`0b7ebf77`), c-ares (`daf7d9d2`) and i2pd
+  (`55adbe6d`). Example configs are in `examples/`.
+  - openssh-portable: the recipe built 18 of the 23 harnesses the
+    project ships (the other 5 do not build from the upstream fuzz
+    Makefile on Linux); a 36-minute `--fuzz-only` run did 25 slices and
+    ~277 M executions with no crash.
+  - c-ares: the recipe built both shipped harnesses; a 21-minute run did
+    ~15 M executions with no crash on the unmodified tree. On scratch
+    copies with planted memory-safety bugs (a heap over-read, a one-byte
+    stack overflow, a use-after-free), each was reproduced 3/3 at the top
+    tier within minutes, and the printed reproduce command crashed again
+    by hand.
+  - i2pd: the recipe built three hand-written harnesses
+    (`examples/i2pd-harnesses/`); short slices reproduced a real
+    null-pointer dereference in unmodified code (reported privately, not
+    published).
+- Phase A was run (`--dry-run`) on openssh-portable (4801 functions) and
+  i2pd (3913), and the risk ranking and grouping were checked and tuned
+  against those two.
+- Both build modes work on all three: recipe (the project's own build)
+  and auto (the scanner closes over the files a harness needs - up to
+  ~90 for an i2pd harness).
+- A two-lane scan of openssh-portable with a scripted model that returns
+  a mix of empty, plausible, malformed, truncated, slow and 500/503
+  responses: ~5100 LLM calls over 45 minutes, resident memory flat at
+  ~96 MB, database ~10 MB, the time budget and resume worked.
+
 **Not validated:**
 
-- **No real model has been used.** Neither a Strata endpoint nor a real
-  Ollama server was available during development. The Strata support is
-  written against its documented behaviour (OpenAI-compatible API under
-  `/v1` on `127.0.0.1:8080`, reasoning in `reasoning_content`). Prompt
-  quality, harness-writing success rate and judge accuracy with an actual
-  model are unknown. Run `--check` and a short `--time-budget` scan first.
-- **No real codebase has been scanned.** The fixture is ~250 lines.
-  Throughput, memory use and false-positive rates at scale are unmeasured.
-- `config.i2pd.yaml` (its fuzzing section in particular),
-  `scripts/setup-debian.sh` and the systemd unit were updated but not run
+- **No real model has been used.** Every run above used a scripted fake
+  server. Neither a Strata endpoint nor a real Ollama server was
+  available. The Strata support is written against its documented
+  behaviour (OpenAI-compatible API under `/v1` on `127.0.0.1:8080`,
+  reasoning in `reasoning_content`). Prompt quality, harness-writing
+  success rate and judge accuracy with an actual model are unknown. Run
+  `--check` and a short `--time-budget` scan first.
+- `scripts/setup-debian.sh` and the systemd unit were updated but not run
   end to end.
 - Fuzzing covers C and C++ only. For other languages the scan is LLM-only.
 

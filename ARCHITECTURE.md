@@ -8,8 +8,10 @@ that a scan of a real codebase ends with at least one real, reproducible
 bug in the report, ranked above the noise?**
 
 Numbers in this document are design estimates unless they say
-"measured". Nothing has been measured against a real model or a real
-codebase yet (see README, "What has and has not been validated").
+"measured". The fuzzing lane has been run on real codebases
+(openssh-portable, c-ares, i2pd); the LLM lane has only ever talked to a
+scripted fake model, never a real one (see README, "What has and has not
+been validated").
 
 ---
 
@@ -433,11 +435,18 @@ costs context and grouping quality but not correctness of findings.
 
 ## Things a maintainer should know are weak
 
-- No real model or real project has been through it. Prompt wording,
-  the harness-writing loop and the triage prompt are first drafts
-  validated only against a scripted fake.
-- The fuzz scheduler is simple and unmeasured.
-- `auto` builds will fail on most projects with a real build system.
+- No real model has been through it. Prompt wording, the harness-writing
+  loop and the triage prompt are first drafts validated only against a
+  scripted fake. The fuzzing lane, by contrast, has been run on real
+  projects (openssh-portable, c-ares, i2pd; see README, "Validated on
+  real code").
+- The fuzz scheduler is simple, and measured only at the scale of one
+  45-minute two-lane scan.
+- `auto` builds need generated headers or a config.h from a real build
+  system; `fuzzing.build.setup_commands` runs that step first (a
+  configure, a cmake) even in auto mode, after which the closure can
+  compile. For openssh and i2pd, recipe mode (the project's own build)
+  is more reliable; auto is a fallback.
 - The stack hash is coarse by design; report-level clustering is
   coarser still.
 - Token estimates are characters / 4.

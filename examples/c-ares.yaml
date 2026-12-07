@@ -1,0 +1,62 @@
+# Fuzzing c-ares with its own libFuzzer harnesses (test/ares-test-fuzz.c,
+# test/ares-test-fuzz-name.c), built with CMake.
+#
+# WHAT WAS RUN (December 2026, one 4-core / 15 GB machine, as root, so
+# builds and fuzzers ran as `nobody` under bubblewrap):
+#   c-ares daf7d9d202d760e306faffd5b62ddc3f8f7a971d (2026-12-06)
+#   Ubuntu 24.04: clang-18 1:18.1.3-1ubuntu1, libclang-rt-18-dev,
+#   cmake 3.28.3, ninja-build 1.11.1, bubblewrap 0.9.0
+#
+#   apt install clang-18 libclang-rt-18-dev cmake ninja-build bubblewrap
+#
+#   python -m scanner.main --config examples/c-ares.yaml \
+#       --target /path/to/c-ares --workdir /tmp/scan-c-ares --test-build
+#   python -m scanner.main --config examples/c-ares.yaml \
+#       --target /path/to/c-ares --workdir /tmp/scan-c-ares \
+#       --fuzz-only --time-budget 0.35
+#
+# Result on the unmodified tree: both harnesses were found. They sit in
+# test/, which the analysis skips, but harness discovery does not. Their
+# seed inputs came from test/fuzzinput and test/fuzznames. The run took
+# 21 minutes: 7 slices, about 35 CPU-minutes and 15 million executions,
+# with coverage at 12,198 and 14,146 edges. There were no crashes.
+#
+# Seeded-bug check, on scratch copies with realistic bugs planted:
+#   * the length check removed from ares_buf_fetch_bytes_dup()
+#     (a heap over-read while parsing DNS answers)
+#   * an off-by-one in ares_buf_tag_fetch_string() (a one-byte stack
+#     overflow, reached from ares_set_servers_csv() through URI parsing)
+#   * a missing return after free in ares_dns_parse_and_set_dns_str()
+#     (a use-after-free and a double free on a blank CAA tag)
+# The first two were reproduced 3/3 about two minutes after the build.
+# The third came out of the first 5-minute slice. Each was reported at
+# the crash_reproduced tier, and each printed reproduce command crashes
+# again when run by hand as `nobody`.
+# The shallow over-read ends slices early (the targets are then
+# "saturated"), so deeper bugs need it fixed first.
+
+target:
+  project_name: c-ares
+  languages: [c, cpp]
+
+sast:
+  semgrep: {enabled: false}
+
+fuzzing:
+  enabled: true
+  workers: 4
+  slice_seconds: 300
+  build:
+    mode: recipe
+    setup_commands:
+      # A static library, built with the sanitizer flags. They are passed
+      # explicitly because CMake reads CFLAGS from the environment only on
+      # the first configure of a build directory.
+      - >-
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+        -DCARES_STATIC=ON -DCARES_SHARED=OFF -DCARES_BUILD_TESTS=OFF
+        -DCARES_BUILD_TOOLS=OFF
+        -DCMAKE_C_COMPILER="$CC" -DCMAKE_C_FLAGS="$CFLAGS"
+      - cmake --build build -j"$(nproc)"
+    link_args: [build/lib/libcares.a]
+    include_dirs: [include, build, src/lib]
