@@ -357,6 +357,38 @@ class TestLLMClient(unittest.TestCase):
             # The retry carried the bad answer back with a fix-it instruction.
             self.assertEqual(len(server.requests[1]["messages"]), 4)
 
+    def test_json_cut_off_at_the_output_limit_gets_more_room_not_a_nudge(self):
+        replies = iter([{"content": '{"findings": [{"cwe_id": "CW',
+                         "finish_reason": "length"},
+                        '{"findings": [{"cwe_id": "CWE-1"}]}'])
+        with FakeLLMServer(lambda r: next(replies)) as server:
+            client = self.client(server, context_window=32768)
+            from scanner.config import SamplingConfig
+            result = self.analyze(client, sampling=SamplingConfig(num_predict=1024))
+            self.assertEqual(result["findings"][0]["cwe_id"], "CWE-1")
+            self.assertEqual(len(server.requests[1]["messages"]), 2)
+            self.assertEqual(server.requests[1]["max_tokens"], 2048)
+
+    def test_an_output_budget_the_window_cannot_grow_is_not_resent(self):
+        replies = iter(["", '{"findings": []}'])
+        with FakeLLMServer(lambda r: next(replies)) as server:
+            # 4096-token window: the prompt leaves no room beyond the
+            # (already clamped) first budget.
+            client = self.client(server, context_window=4096)
+            from scanner.config import SamplingConfig
+            self.analyze(client, user_prompt="x" * 12000,
+                         sampling=SamplingConfig(num_predict=4096))
+            first, second = server.requests[:2]
+            self.assertNotEqual(first["messages"], second["messages"])
+            self.assertLess(len(second["messages"][1]["content"]),
+                            len(first["messages"][1]["content"]))
+
+    def test_nudges_do_not_ask_a_judge_for_findings(self):
+        replies = iter(["no", "still no", '{"verdict": "CONFIRMED"}'])
+        with FakeLLMServer(lambda r: next(replies)) as server:
+            self.analyze(self.client(server), minimal_system_prompt="judge schema")
+            self.assertNotIn("findings", server.requests[2]["messages"][-1]["content"])
+
     def test_fenced_json_is_accepted(self):
         with FakeLLMServer(lambda r: 'Sure:\n```json\n{"findings": []}\n```') as server:
             from scanner.llm_client import call_failed

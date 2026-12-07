@@ -6,8 +6,10 @@ protocols: Ollama, and OpenAI-compatible servers such as Strata). It adds
 what every call site needs and no backend provides:
 
 RETRY STRATEGY (adaptive, based on failure mode):
-    - On EMPTY response: grow the output budget (reasoning models that
-      spent it all on thinking), then fall back to a minimal prompt
+    - On EMPTY response, or JSON cut off at the output limit: grow the
+      output budget (reasoning models that spent it all on thinking),
+      then fall back to a minimal prompt. A grown budget that the window
+      cannot hold is skipped rather than sent again unchanged.
     - On BAD JSON: up to 3 nudge attempts appending the bad response + a
       "fix it" instruction, then minimal prompt
     - On EXCEPTION: pause and retry (longer pause for GPU OOM)
@@ -161,11 +163,8 @@ _WARMUP_NUM_CTX = 16384
 
 def _compute_num_ctx(input_tokens: int, num_predict: int, margin: int = 512) -> int:
     """
-    Round up to the next ladder step above (input + output + margin).
-
-    Capped at 16384 regardless of prompt size - see note above. The
-    scanner's retry ladder will trim oversized prompts rather than
-    raising this ceiling.
+    Round up to the next ladder step above (input + output + margin),
+    capped at the last step (see the note above).
     """
     needed = input_tokens + num_predict + margin
     for step in _CTX_LADDER:
@@ -367,6 +366,10 @@ class LLMClient:
         Adaptive retry. The next strategy is chosen based on HOW the
         previous attempt failed, not just the attempt number.
         """
+        # The default minimal prompt and the JSON nudges speak of a
+        # {"findings": [...]} reply; calls with another schema (judge,
+        # crash triage, seeds) pass their own minimal prompt.
+        findings_schema = force_json and minimal_system_prompt is None
         if minimal_system_prompt is None and not force_json:
             minimal_system_prompt = system_prompt
         MAX_ATTEMPTS = 8
@@ -396,6 +399,20 @@ class LLMClient:
                 json_nudge_count=json_nudge_count,
                 minimal_system_prompt=minimal_system_prompt,
             )
+            if strategy.startswith("grow_output") and attempts and \
+                    options["num_predict"] <= attempts[-1].num_predict:
+                # A fixed window had no room to grow into: this would be
+                # the request that just failed, sent again.
+                strategy = "minimal"
+                options, attempt_messages = self._build_attempt(
+                    strategy=strategy,
+                    base_options=base_options,
+                    base_messages=messages,
+                    current_messages=current_messages,
+                    user_prompt=user_prompt,
+                    json_nudge_count=json_nudge_count,
+                    minimal_system_prompt=minimal_system_prompt,
+                )
 
             logger.debug(
                 f"  attempt {attempt_num}/{MAX_ATTEMPTS} "
@@ -487,16 +504,22 @@ class LLMClient:
                 record.outcome = "bad_json"
                 attempts.append(record)
 
+                if result.finish_reason == "length":
+                    # Cut off at the output limit, not malformed: asking
+                    # it to fix the JSON gets the same truncation again.
+                    empty_streak += 1
+                    next_strategy = self._next_on_empty(empty_streak)
+                    continue
+
                 # Append bad response + nudge instruction for the next attempt
                 current_messages = list(messages) + [
                     {"role": "assistant", "content": content},
                     {"role": "user", "content": self._json_nudge_text(
-                        json_nudge_count
+                        json_nudge_count, findings_schema
                     )},
                 ]
                 json_nudge_count += 1
                 next_strategy = self._next_on_bad_json(json_nudge_count)
-                await asyncio.sleep(1)
                 continue
 
             except Exception as e:
@@ -642,26 +665,6 @@ class LLMClient:
             self._fit_context(options, base_messages, fixed_window)
             return options, list(base_messages)
 
-        if strategy == "reduce_output":
-            # Legacy name retained for backwards compatibility with older
-            # failure paths. Rarely hit now.
-            options["num_predict"] = max(1024, options["num_predict"] // 2)
-            return options, list(base_messages)
-
-        if strategy == "reduce_ctx":
-            # Halve num_ctx (min 4096) and trim the prompt body
-            new_ctx = max(4096, options["num_ctx"] // 2)
-            options["num_ctx"] = new_ctx
-            options["num_predict"] = min(options["num_predict"], 2048)
-            options["temperature"] = 0.3
-
-            trimmed_user = self._trim_user_prompt(user_prompt, max_chars=8000)
-            trimmed_messages = [
-                base_messages[0],  # keep system prompt
-                {"role": "user", "content": trimmed_user},
-            ]
-            return options, trimmed_messages
-
         if strategy.startswith("json_nudge_"):
             # current_messages already has the bad response + nudge appended
             options["temperature"] = min(
@@ -748,13 +751,21 @@ class LLMClient:
         return body + task
 
     @staticmethod
-    def _json_nudge_text(nudge_index: int) -> str:
+    def _json_nudge_text(nudge_index: int, findings_schema: bool = True) -> str:
         """Escalating firmness for successive JSON nudges."""
         if nudge_index == 0:
             return (
                 "That response was not valid JSON. Respond ONLY with a JSON "
                 'object. Start with { and end with }. No markdown fences, '
                 "no prose, no explanation."
+            )
+        if not findings_schema:
+            # Not a findings reply: an empty findings list would parse
+            # and then be useless (a judge reply without a verdict).
+            return (
+                "Still not valid JSON. Reply with ONLY the JSON object your "
+                "instructions describe, with every field they require. Do "
+                "not wrap it in code fences. Do not explain."
             )
         if nudge_index == 1:
             return (

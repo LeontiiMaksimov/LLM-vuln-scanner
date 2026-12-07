@@ -110,7 +110,8 @@ class FakeLLMServer:
     # ── Request handling ─────────────────────────────────────
 
     def _answer(self, request: dict) -> tuple[int, dict]:
-        """Shared by both protocols: returns (status, {"content", "reasoning"})."""
+        """Shared by both protocols: returns (status, {"content", "reasoning",
+        "finish_reason"})."""
         with self._lock:
             self.requests.append(request)
         try:
@@ -121,8 +122,10 @@ class FakeLLMServer:
             return reply.status, {"error": {"message": reply.message}}
         if isinstance(reply, dict):
             return 200, {"content": reply.get("content", ""),
-                         "reasoning": reply.get("reasoning", self.reasoning)}
-        return 200, {"content": str(reply), "reasoning": self.reasoning}
+                         "reasoning": reply.get("reasoning", self.reasoning),
+                         "finish_reason": reply.get("finish_reason", "stop")}
+        return 200, {"content": str(reply), "reasoning": self.reasoning,
+                     "finish_reason": "stop"}
 
     def _handler_class(self):
         server = self
@@ -191,7 +194,7 @@ class FakeLLMServer:
                         "id": "chatcmpl-fake", "object": "chat.completion",
                         "model": request.get("model"),
                         "choices": [{"index": 0, "message": message,
-                                     "finish_reason": "stop"}],
+                                     "finish_reason": reply["finish_reason"]}],
                         "usage": {"prompt_tokens": 10, "completion_tokens": 5,
                                   "total_tokens": 15},
                     })
