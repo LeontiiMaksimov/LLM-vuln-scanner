@@ -32,6 +32,7 @@ import hashlib
 import sqlite3
 import subprocess
 from pathlib import Path
+from typing import Optional
 
 from scanner.config import FilteringConfig
 
@@ -251,6 +252,39 @@ def get_git_modified_dates(rel_paths: list[str], repo_root: str) -> dict[str, st
     return result
 
 
+# skip_directories entries that usually hold build OUTPUT, but are also
+# used as names for real source directories (e.g. a `build/` of tool
+# sources, Linux's tools/build). They are skipped only when git does not
+# track any source file under them.
+BUILD_OUTPUT_DIR_NAMES = frozenset({'build', 'dist', 'out', 'target', 'bin', 'obj'})
+
+
+def git_tracked_source_dirs(repo_root: str) -> Optional[set[str]]:
+    """
+    Repository-relative directories (with all their ancestors) that
+    contain a git-tracked file with a known source extension. None when
+    the target is not a git checkout or git is unavailable.
+    """
+    try:
+        listing = subprocess.run(
+            ['git', 'ls-files', '-z'], capture_output=True, cwd=repo_root,
+            timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listing.returncode != 0:
+        return None
+    dirs: set[str] = set()
+    for raw in listing.stdout.split(b'\0'):
+        path = raw.decode('utf-8', errors='replace')
+        if Path(path).suffix.lower() not in LANG_MAP:
+            continue
+        parent = os.path.dirname(path)
+        while parent and parent not in dirs:
+            dirs.add(parent)
+            parent = os.path.dirname(parent)
+    return dirs
+
+
 def run_inventory(
     repo_root: str,
     db: sqlite3.Connection,
@@ -272,6 +306,12 @@ def run_inventory(
     # and we add per-subdirectory ones lazily during the walk.
     gitignore = GitignoreMatcher(repo_root)
 
+    real_root = os.path.realpath(repo_root)
+    tracked_dirs = None
+    if skip_dirs & BUILD_OUTPUT_DIR_NAMES:
+        tracked_dirs = git_tracked_source_dirs(repo_root)
+    kept_tracked: list[str] = []
+
     # First pass: collect all source file paths
     discovered: list[tuple[str, str, str]] = []  # (full_path, rel_path, language)
 
@@ -288,9 +328,13 @@ def run_inventory(
         # Modifying dirnames during walk is the documented way to do this.
         kept_dirs = []
         for d in dirnames:
-            if d in skip_dirs:
-                continue
             sub_rel = f"{cur_rel}/{d}" if cur_rel else d
+            if d in skip_dirs:
+                if not (d in BUILD_OUTPUT_DIR_NAMES and tracked_dirs
+                        and sub_rel in tracked_dirs):
+                    continue
+                # Committed source, not build output.
+                kept_tracked.append(sub_rel)
             if gitignore.should_ignore(sub_rel, is_dir=True):
                 continue
             kept_dirs.append(d)
@@ -307,6 +351,13 @@ def run_inventory(
 
             full_path = os.path.join(dirpath, filename)
             rel_path = os.path.relpath(full_path, repo_root).replace(os.sep, '/')
+            if os.path.islink(full_path):
+                # A link to another file of the repository would be
+                # analysed twice; a dangling one cannot be read.
+                real = os.path.realpath(full_path)
+                if not os.path.isfile(real) or \
+                        real.startswith(real_root + os.sep):
+                    continue
 
             # Final gitignore check on the file itself
             if gitignore.should_ignore(rel_path, is_dir=False):
@@ -343,9 +394,13 @@ def run_inventory(
         generated = is_generated_file(head)
         test = is_test_file(rel_path)
 
-        if generated and filtering.skip_generated_files:
+        # The flags mean "not analysed": with skip_test_files or
+        # skip_generated_files off they stay 0, and the file is scanned.
+        generated = generated and filtering.skip_generated_files
+        test = test and filtering.skip_test_files
+        if generated:
             skipped_generated += 1
-        if test and filtering.skip_test_files:
+        if test:
             skipped_test += 1
 
         values = (language, framework_str, loc, git_dates.get(rel_path, ''),
@@ -380,12 +435,26 @@ def run_inventory(
                 (*values, known[0])
             )
             changed += 1
-        # Unchanged file: keep the row, its functions and their results.
+        else:
+            # Unchanged file: keep the row, its functions and their
+            # results; only the skip flags follow the current config.
+            cursor.execute(
+                "UPDATE files SET is_test = ?, is_generated = ? WHERE id = ?",
+                (1 if test else 0, 1 if generated else 0, known[0]))
 
         file_count += 1
         total_loc += loc
 
     db.commit()
+
+    if kept_tracked:
+        import logging
+        logging.getLogger(__name__).info(
+            "Scanning %d director%s named like build output because git "
+            "tracks source in %s: %s", len(kept_tracked),
+            "y" if len(kept_tracked) == 1 else "ies",
+            "it" if len(kept_tracked) == 1 else "them",
+            ", ".join(kept_tracked[:5]) + (" ..." if len(kept_tracked) > 5 else ""))
 
     stats = {
         'total_files': file_count,

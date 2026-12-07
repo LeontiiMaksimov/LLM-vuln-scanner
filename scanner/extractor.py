@@ -25,8 +25,10 @@ PERFORMANCE:
 """
 
 from __future__ import annotations
+import ast
 import json
 import os
+import re
 import sqlite3
 from typing import Optional
 
@@ -138,7 +140,9 @@ def grammar_install_hint(languages) -> str:
 
 FUNC_NODES: dict[str, list[str]] = {
     'c': ['function_definition'],
-    'cpp': ['function_definition', 'template_declaration'],
+    # Not template_declaration: it wraps a function_definition (found by
+    # the walk anyway) or a whole class template, which is not a function.
+    'cpp': ['function_definition'],
     'java': ['method_declaration', 'constructor_declaration'],
     'python': ['function_definition'],
     'javascript': ['function_declaration', 'method_definition',
@@ -184,28 +188,55 @@ def get_parser_for(language: str):
 
 # ─── Extraction helpers ──────────────────────────────────────
 
+# Declarators that wrap the function declarator: `char *f(...)`,
+# `T &f(...)`, `(f)(...)`, `int f(...) [[attr]]`.
+_DECLARATOR_WRAPPERS = (
+    'pointer_declarator', 'parenthesized_declarator', 'reference_declarator',
+    'attributed_declarator',
+)
+
+
+def _function_declarator(node: Node) -> Optional[Node]:
+    """
+    The function_declarator of a C/C++ function_definition. Wrapper
+    declarators are unwrapped; tree-sitter-cpp gives reference_declarator
+    no `declarator` field, so fall back to its last named child (a
+    function returning `T&` used to come out as '<anonymous>').
+    """
+    declarator = node.child_by_field_name('declarator')
+    for _ in range(16):
+        if declarator is None or declarator.type not in _DECLARATOR_WRAPPERS:
+            break
+        inner = declarator.child_by_field_name('declarator')
+        if inner is None:
+            named = [c for c in declarator.named_children
+                     if c.type.endswith('declarator') or c.type in (
+                         'identifier', 'qualified_identifier')]
+            inner = named[-1] if named else None
+        declarator = inner
+    if declarator is not None and declarator.type == 'function_declarator':
+        return declarator
+    return None
+
+
 def extract_function_name(node: Node, source: bytes, lang: str) -> str:
     """
     Extract the function name from a function definition node.
     The exact path through the AST depends on the language grammar.
     """
     if lang in ('c', 'cpp'):
-        # C/C++: function_definition → declarator → function_declarator → identifier
-        # The declarator may be wrapped in pointer_declarator, parenthesized_declarator
-        declarator = node.child_by_field_name('declarator')
-        while declarator and declarator.type in (
-            'pointer_declarator', 'parenthesized_declarator',
-            'reference_declarator'
-        ):
-            inner = declarator.child_by_field_name('declarator')
-            if not inner:
-                break
-            declarator = inner
-
-        if declarator and declarator.type == 'function_declarator':
+        # function_definition -> declarator -> function_declarator -> name,
+        # possibly wrapped in pointer/reference/parenthesized declarators.
+        declarator = _function_declarator(node)
+        if declarator is not None:
             name_node = declarator.child_by_field_name('declarator')
             if name_node:
-                return _node_text(name_node, source)
+                return _clean_c_name(_node_text(name_node, source))
+        declarator = node.child_by_field_name('declarator')
+        if declarator is not None and declarator.type in (
+                'operator_cast', 'qualified_identifier'):
+            # Conversion operator: `operator bool() const`, `T::operator int()`.
+            return _clean_c_name(_node_text(declarator, source).split('(')[0])
 
     elif lang in ('java', 'python', 'javascript', 'typescript', 'go', 'rust'):
         name_node = node.child_by_field_name('name')
@@ -215,21 +246,24 @@ def extract_function_name(node: Node, source: bytes, lang: str) -> str:
     return '<anonymous>'
 
 
+def _clean_c_name(name: str) -> str:
+    """
+    `Foo:: Bar` -> `Foo::Bar`. An unknown macro before the return type
+    (`static INLINE ret_t name(...)`) can make the grammar glue the
+    return type onto the name; keep the last word. `operator new` and
+    conversion operators are the only names with a space in them.
+    """
+    name = re.sub(r'\s*::\s*', '::', name.strip())
+    if re.search(r'\boperator\b', name):
+        return re.sub(r'\s+', ' ', name)
+    return name.split()[-1] if name.split() else name
+
+
 def extract_parameters(node: Node, source: bytes, lang: str) -> str:
     """Extract parameter list as raw text. Used for signatures in prompts."""
     if lang in ('c', 'cpp'):
-        declarator = node.child_by_field_name('declarator')
-        # Drill through pointer/reference wrappers
-        while declarator and declarator.type in (
-            'pointer_declarator', 'parenthesized_declarator',
-            'reference_declarator'
-        ):
-            inner = declarator.child_by_field_name('declarator')
-            if not inner:
-                break
-            declarator = inner
-
-        if declarator and declarator.type == 'function_declarator':
+        declarator = _function_declarator(node)
+        if declarator is not None:
             params = declarator.child_by_field_name('parameters')
             if params:
                 return _node_text(params, source)
@@ -254,6 +288,20 @@ def find_enclosing_class(node: Node, source: bytes, lang: str) -> Optional[str]:
     return None
 
 
+def _iter_nodes(root: Node):
+    """
+    Every node under `root`, depth-first in source order. Iterative: a
+    long else-if chain or a long `a + b + ...` nests deeper than Python's
+    recursion limit, and a RecursionError used to cost every function in
+    the file.
+    """
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.children))
+
+
 def extract_imports(root: Node, source: bytes, lang: str) -> str:
     """Extract all import/include statements from the file."""
     import_types = set(IMPORT_NODES.get(lang, []))
@@ -261,16 +309,11 @@ def extract_imports(root: Node, source: bytes, lang: str) -> str:
         return ''
 
     imports: list[str] = []
-
-    def walk(node: Node):
+    for node in _iter_nodes(root):
         if node.type in import_types:
             text = _node_text(node, source).strip()
             if text:
                 imports.append(text)
-        for child in node.children:
-            walk(child)
-
-    walk(root)
     return '\n'.join(imports[:100])  # Cap at 100 imports for memory
 
 
@@ -287,8 +330,7 @@ def extract_call_sites(node: Node, source: bytes) -> list[str]:
         ptr->method()   → method
     """
     calls: list[str] = []
-
-    def walk(n: Node):
+    for n in _iter_nodes(node):
         if n.type == 'call_expression':
             func = n.child_by_field_name('function')
             if func:
@@ -301,10 +343,6 @@ def extract_call_sites(node: Node, source: bytes) -> list[str]:
                 text = text.split('(')[0].strip()
                 if text and text.isidentifier():
                     calls.append(text)
-        for child in n.children:
-            walk(child)
-
-    walk(node)
 
     # Deduplicate while preserving order (some functions call same callee
     # multiple times - we only need to record the relationship once)
@@ -315,6 +353,160 @@ def extract_call_sites(node: Node, source: bytes) -> list[str]:
             seen.add(c)
             unique.append(c)
     return unique
+
+
+# ─── Preprocessor conditionals ───────────────────────────────
+#
+# tree-sitter parses C/C++ without running the preprocessor. Code such as
+#
+#     #ifdef HAVE_FCHMOD
+#         if (fchmod(fd, mode)) {
+#     #else
+#         if (chmod(path, mode)) {
+#     #endif
+#
+# has two opening braces for one closing brace as far as the grammar can
+# tell, and the parse of everything after it degrades into ERROR nodes:
+# on openssh-portable this lost scp.c's sink(), glob.c's globtilde() and
+# others, silently. When a C/C++ parse has errors the file is parsed a
+# second time with one branch of each conditional kept and the rest (and
+# the directive lines themselves) blanked to spaces. Blanking keeps every
+# byte offset and line number, so function bodies are still cut from the
+# ORIGINAL text, alternative branches included.
+
+_PP_CONDITIONAL = re.compile(
+    rb'^[ \t]*#[ \t]*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)$')
+
+_AST_ALLOWED = (
+    ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not,
+    ast.USub, ast.UAdd, ast.Invert, ast.BinOp, ast.Add, ast.Sub, ast.Mult,
+    ast.FloorDiv, ast.Mod, ast.LShift, ast.RShift, ast.BitAnd, ast.BitOr,
+    ast.BitXor, ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt,
+    ast.GtE, ast.Constant,
+)
+
+
+def _eval_int_expr(text: str) -> Optional[int]:
+    """Value of an integer expression in Python syntax, or None."""
+    try:
+        tree = ast.parse(text, mode='eval')
+    except (SyntaxError, ValueError):
+        return None
+    for node in ast.walk(tree):
+        if not isinstance(node, _AST_ALLOWED):
+            return None
+        if isinstance(node, ast.Constant) and not isinstance(node.value, int):
+            return None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.LShift, ast.Pow)):
+            return None     # no 1 << 10**9 surprises
+    try:
+        return int(eval(compile(tree, '<pp>', 'eval'), {'__builtins__': {}}, {}))
+    except Exception:
+        return None
+
+
+def _pp_condition(kind: str, expr: str, is_cpp: bool) -> Optional[bool]:
+    """
+    Truth of a conditional directive when it can be known without the
+    build configuration: `#if 0`/`#if 1`, and tests of __cplusplus (known
+    from the grammar the file is parsed with). None otherwise.
+    """
+    expr = re.sub(r'/\*.*?\*/|//.*', ' ', expr).strip()
+    if kind in ('ifdef', 'ifndef', 'elifdef', 'elifndef'):
+        if expr.split()[:1] != ['__cplusplus']:
+            return None
+        return is_cpp if kind in ('ifdef', 'elifdef') else not is_cpp
+    mentions_cpp = '__cplusplus' in expr
+    expr = re.sub(r'\bdefined\s*\(\s*__cplusplus\s*\)|\bdefined\s+__cplusplus\b',
+                  '1' if is_cpp else '0', expr)
+    expr = re.sub(r'\b__cplusplus\b', '201703' if is_cpp else '0', expr)
+    if not mentions_cpp and re.search(
+            r'[A-Za-z_]', re.sub(r'\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\b', '', expr)):
+        return None     # depends on the build configuration
+    values = set()
+    # Other macros are unknown: evaluate with all of them 0 and all 1; if
+    # both agree, the outcome does not depend on them.
+    for unknown in ('0', '1'):
+        t = re.sub(r'\bdefined\s*\(\s*\w+\s*\)|\bdefined\s+\w+', unknown, expr)
+        t = re.sub(r'\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\b', r'\1', t)
+        t = re.sub(r'\b[A-Za-z_]\w*\b', unknown, t)
+        t = t.replace('&&', ' and ').replace('||', ' or ').replace('/', '//')
+        t = re.sub(r'!(?!=)', ' not ', t)
+        value = _eval_int_expr(t)
+        if value is None:
+            return None
+        values.add(bool(value))
+    return values.pop() if len(values) == 1 else None
+
+
+def blank_inactive_branches(source: bytes, is_cpp: bool) -> bytes:
+    """
+    `source` with one branch of every #if/#ifdef/#ifndef kept and the
+    others, and every conditional directive line, replaced by spaces.
+    The kept branch is the first one not known to be false (see
+    _pp_condition). Same length, same line numbers.
+    """
+    lines = source.split(b'\n')
+    out: list[bytes] = []
+    # Per open conditional: [parent_active, a_branch_was_taken]
+    stack: list[list[bool]] = []
+    active = True
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _PP_CONDITIONAL.match(line)
+        if m is None:
+            out.append(line if active else _spaces(line))
+            i += 1
+            continue
+        # A directive may continue over backslash-newlines.
+        j = i
+        while lines[j].rstrip(b'\r').endswith(b'\\') and j + 1 < len(lines):
+            j += 1
+        kind = m.group(1).decode()
+        expr = b' '.join([m.group(2)] + [l.rstrip(b'\\') for l in lines[i + 1:j + 1]])
+        expr_text = expr.replace(b'\\', b' ').decode('utf-8', errors='replace')
+        if kind in ('if', 'ifdef', 'ifndef'):
+            take = _pp_condition(kind, expr_text, is_cpp) is not False
+            stack.append([active, take])
+            active = active and take
+        elif kind in ('elif', 'elifdef', 'elifndef'):
+            if stack:
+                parent, taken = stack[-1]
+                take = not taken and _pp_condition(kind, expr_text, is_cpp) is not False
+                stack[-1][1] = taken or take
+                active = parent and take
+        elif kind == 'else':
+            if stack:
+                parent, taken = stack[-1]
+                stack[-1][1] = True
+                active = parent and not taken
+        else:   # endif
+            if stack:
+                active = stack.pop()[0]
+        out.extend(_spaces(l) for l in lines[i:j + 1])
+        i = j + 1
+    return b'\n'.join(out)
+
+
+def _spaces(line: bytes) -> bytes:
+    return b' ' * len(line.rstrip(b'\r')) + (b'\r' if line.endswith(b'\r') else b'')
+
+
+def _error_bytes(root: Node) -> int:
+    """Bytes covered by ERROR nodes (outermost only), plus missing nodes."""
+    total = 0
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == 'ERROR':
+            total += max(1, node.end_byte - node.start_byte)
+            continue
+        if node.is_missing:
+            total += 1
+        if node.has_error:
+            stack.extend(node.children)
+    return total
 
 
 def estimate_tokens(text: str) -> int:
@@ -370,28 +562,44 @@ def _parse_single_file(
         return ('', [])
 
     root = tree.root_node
-
     imports = extract_imports(root, source, language)
     func_types_set = set(func_types)
+
+    def collect(tree_root: Node, skip_damaged: bool) -> list[Node]:
+        found = []
+        for node in _iter_nodes(tree_root):
+            if node.type in func_types_set and not (skip_damaged and node.has_error):
+                found.append(node)
+        return found
+
+    nodes = collect(root, skip_damaged=False)
+    if root.has_error and language in ('c', 'cpp'):
+        blanked = parser.parse(blank_inactive_branches(source, language == 'cpp'))
+        if blanked is not None and _error_bytes(blanked.root_node) < _error_bytes(root):
+            # The cleaner parse, plus any intact definition of the first
+            # parse it does not cover (e.g. one in an #else branch).
+            kept = collect(blanked.root_node, skip_damaged=False)
+            spans = [(n.start_byte, n.end_byte) for n in kept]
+            for node in collect(root, skip_damaged=True):
+                if not any(node.start_byte < e and s < node.end_byte for s, e in spans):
+                    kept.append(node)
+            nodes = sorted(kept, key=lambda n: n.start_byte)
+
     functions: list[dict] = []
-
-    def walk(node: Node):
-        if node.type in func_types_set:
-            body_text = _node_text(node, source)
-            functions.append({
-                'name': extract_function_name(node, source, language),
-                'class_name': find_enclosing_class(node, source, language),
-                'params': extract_parameters(node, source, language),
-                'start_line': node.start_point[0] + 1,
-                'end_line': node.end_point[0] + 1,
-                'body': body_text,
-                'token_count': estimate_tokens(body_text),
-                'call_sites': json.dumps(extract_call_sites(node, source)),
-            })
-        for child in node.children:
-            walk(child)
-
-    walk(root)
+    for node in nodes:
+        # Offsets are shared by both parses, so text always comes from
+        # the original bytes.
+        body_text = _node_text(node, source)
+        functions.append({
+            'name': extract_function_name(node, source, language),
+            'class_name': find_enclosing_class(node, source, language),
+            'params': extract_parameters(node, source, language),
+            'start_line': node.start_point[0] + 1,
+            'end_line': node.end_point[0] + 1,
+            'body': body_text,
+            'token_count': estimate_tokens(body_text),
+            'call_sites': json.dumps(extract_call_sites(node, source)),
+        })
     return (imports, functions)
 
 

@@ -373,6 +373,9 @@ sast:
 
 # ─── File filtering ───────────────────────────────────────────
 filtering:
+  # Directory names skipped at any depth. dist/build/out/target are
+  # still scanned where git tracks source files in them (committed
+  # source, not build output).
   skip_directories:
     - .git
     - node_modules

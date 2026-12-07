@@ -616,6 +616,92 @@ class TestSchemaMigration(unittest.TestCase):
 
 class TestInventoryAndExtraction(unittest.TestCase):
 
+    def _extract(self, text: str, language: str, suffix: str):
+        from scanner.extractor import _parse_single_file
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "x" + suffix)
+        with open(path, "w") as f:
+            f.write(text)
+        return {f["name"]: f for f in _parse_single_file(path, language)[1]}
+
+    def test_conditional_braces_do_not_lose_later_functions(self):
+        """openssh's scp.c: an `if (..) {` per #ifdef branch broke the
+        parse of the rest of the file, and sink() was never analysed."""
+        text = (
+            "int before(int a) { return a + 1; }\n"
+            "int split(int fd, int m) {\n"
+            "#ifdef HAVE_FCHMOD\n"
+            "\tif (fchmod(fd, m)) {\n"
+            "#else\n"
+            "\tif (chmod(\"x\", m)) {\n"
+            "#endif\n"
+            "\t\treturn -1;\n"
+            "\t}\n"
+            "\treturn 0;\n"
+            "}\n"
+            "void\nsink(int argc, char **argv)\n{\n\tchar buf[16];\n"
+            "\tmemcpy(buf, argv[0], argc);\n}\n"
+            "#if 0\nint dead(void) { return 0; }\n#else\n"
+            "int live(void) { return 1; }\n#endif\n")
+        found = self._extract(text, "c", ".c")
+        self.assertTrue({"before", "split", "sink", "live"} <= set(found), sorted(found))
+        # The body is the original text, both branches included, at the
+        # original line numbers.
+        self.assertIn("chmod(\"x\", m)", found["split"]["body"])
+        self.assertEqual(found["sink"]["start_line"], 12)
+
+    def test_cpp_templates_references_and_operators(self):
+        text = (
+            "namespace a { namespace b {\n"
+            "template <typename T> T twice(T v) { return v + v; }\n"
+            "template <class T> class Box { public: T get() const { return v; } T v; };\n"
+            "std::string& Store::Name(int i) { return names[i]; }\n"
+            "struct S { operator bool() const { return ok; } bool ok; };\n"
+            "std::list<int> Tunnel:: List () const { return l; }\n"
+            "} }\n")
+        found = self._extract(text, "cpp", ".cpp")
+        names = set(found)
+        self.assertNotIn("<anonymous>", names)
+        self.assertTrue({"twice", "get", "Store::Name", "operator bool",
+                         "Tunnel::List"} <= names, sorted(names))
+        # A class template is not a function (it used to be recorded as
+        # one, its whole body included).
+        self.assertEqual(len(found), 5, sorted(names))
+
+    def test_deeply_nested_code_does_not_lose_the_file(self):
+        chain = "".join(f"else if (x == {i}) y = {i};\n" for i in range(1, 1500))
+        text = ("int deep(int x) {\nint y = 0;\nif (x == 0) y = 0;\n" + chain +
+                "return y;\n}\nint after(int a) { return a; }\n")
+        found = self._extract(text, "c", ".c")
+        self.assertIn("deep", found)
+        self.assertIn("after", found)
+
+    def test_skip_flags_and_build_named_source_dirs(self):
+        import subprocess
+        from scanner.config import FilteringConfig
+        from scanner.inventory import run_inventory
+        repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repo, True)
+        for rel in ("tools/build/fixdep.c", "tests/t.c", "out/gen.c", "src/a.c"):
+            os.makedirs(os.path.join(repo, os.path.dirname(rel)), exist_ok=True)
+            with open(os.path.join(repo, rel), "w") as f:
+                f.write("int f(int a) { return a; }\n")
+        os.symlink("a.c", os.path.join(repo, "src", "alias.c"))
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "add", "tools", "tests", "src"], check=True)
+        db = make_db()
+        run_inventory(repo, db, FilteringConfig(), ["c"])
+        rows = dict(db.execute("SELECT path, is_test FROM files"))
+        # tools/build is committed source; out/ is untracked output; the
+        # symlink is the same file again.
+        self.assertEqual(set(rows), {"tools/build/fixdep.c", "tests/t.c", "src/a.c"})
+        self.assertEqual(rows["tests/t.c"], 1)
+        # skip_test_files: false means test files are analysed.
+        run_inventory(repo, db, FilteringConfig(skip_test_files=False), ["c"])
+        self.assertEqual(
+            db.execute("SELECT is_test FROM files WHERE path = 'tests/t.c'").fetchone()[0], 0)
+
     def test_grammars_for_default_languages_are_installed(self):
         """Guards against the silent 'zero functions extracted' failure."""
         from scanner.config import TargetConfig
