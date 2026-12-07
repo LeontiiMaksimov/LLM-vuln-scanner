@@ -170,6 +170,7 @@ def store_findings(
         if not isinstance(f, dict):
             continue
 
+        quote = str(f.get('vulnerable_code') or '')[:2000]
         finding_function = function_id
         finding_code = code_shown
         if group_functions and f.get('function'):
@@ -178,10 +179,22 @@ def store_findings(
                 name.rsplit('::', 1)[-1])
             if member:
                 finding_function, finding_code = member
+        if group_functions and finding_code is None:
+            # No member named (or a name not in the group): the quote
+            # says where the finding is. Without this, a grouped finding
+            # from a model that left out "function" had no function, no
+            # file and no quote check at all.
+            for member_id, body in group_functions.values():
+                if quote_in_code(quote, body):
+                    finding_function, finding_code = member_id, body
+                    break
+            else:
+                # Checked against the whole group: a quote found in none
+                # of it is not verified.
+                finding_code = "\n".join(body for _, body in group_functions.values())
 
         cwe = str(f.get('cwe_id', f.get('cwe', '')))[:50]
         affected_lines = str(f.get('affected_lines', ''))[:100]
-        quote = str(f.get('vulnerable_code') or '')[:2000]
         confidence = _coerce_confidence(f.get('confidence', 0.5))
 
         quote_ok = quote_in_code(quote, finding_code)

@@ -1060,6 +1060,32 @@ class TestStoreFindings(unittest.TestCase):
                               "WHERE id = ?", ids).fetchone()
         self.assertEqual(tuple(row), (1, 1))
 
+    def test_group_finding_without_a_function_is_placed_by_its_quote(self):
+        # A grouped finding that leaves out "function" (or names one not
+        # in the group) had no function, no file, and no quote check:
+        # 413 of 595 findings in a scripted openssh-portable run.
+        from scanner.analyzer import store_findings
+        other = "int g(int x) {\n    return x + 1;\n}"
+        self.db.execute(
+            "INSERT INTO functions (id, file_id, name, body, start_line, end_line, "
+            "token_count) VALUES (2, 1, 'g', ?, 20, 22, 20)", (other,))
+        members = {"g": (2, other), "f": (1, self.body)}
+        placed = store_findings(
+            self.db, 5, None, None, None,
+            {"findings": [{"cwe_id": "CWE-120", "severity": "HIGH", "confidence": 0.8,
+                           "description": "d", "vulnerable_code": "strcpy(b, p);"}]},
+            group_functions=members)
+        invented = store_findings(
+            self.db, 5, None, None, None,
+            {"findings": [{"cwe_id": "CWE-134", "severity": "HIGH", "confidence": 0.8,
+                           "description": "d", "function": "nonexistent",
+                           "vulnerable_code": "printf(p);"}]},
+            group_functions=members)
+        rows = [tuple(self.db.execute(
+            "SELECT function_id, quote_verified FROM llm_findings WHERE id = ?",
+            ids).fetchone()) for ids in (placed, invented)]
+        self.assertEqual(rows, [(1, 1), (None, 0)])
+
     def test_lines_come_from_the_verified_quote_not_the_models_count(self):
         # The body is shown without line numbers; two different overflows
         # in one function, both "located" by the model on the whole
