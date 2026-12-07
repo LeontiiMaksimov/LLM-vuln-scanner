@@ -1,40 +1,50 @@
 """
-llm_client.py - Ollama client using the SYNC chat() API.
+llm_client.py - Reliable LLM calls on top of a pluggable backend.
 
-The async Ollama client throws silent exceptions. The sync client
-(from ollama import chat) works reliably. We wrap it in
-asyncio.to_thread() so it doesn't block the event loop.
+LLMClient wraps one model endpoint (see llm_backends.py for the wire
+protocols: Ollama, and OpenAI-compatible servers such as Strata). It adds
+what every call site needs and no backend provides:
 
 RETRY STRATEGY (adaptive, based on failure mode):
-    - On EMPTY response: reduce num_predict, then trim context, then minimal prompt
-    - On BAD JSON: up to 3 nudge attempts appending the bad response + a "fix it"
-      instruction, then minimal prompt
+    - On EMPTY response: grow the output budget (reasoning models that
+      spent it all on thinking), then fall back to a minimal prompt
+    - On BAD JSON: up to 3 nudge attempts appending the bad response + a
+      "fix it" instruction, then minimal prompt
     - On EXCEPTION: pause and retry (longer pause for GPU OOM)
 
-    Total attempts capped at 8 (was 5). The extra budget almost all goes to
-    JSON nudging, which empirically is the most common recoverable failure.
+    Total attempts capped at 8. The ladder is identical for all backends;
+    only how a context size is applied differs (below).
 
-ADAPTIVE num_ctx:
-    Ollama allocates KV cache sized to num_ctx per parallel slot. With
-    OLLAMA_NUM_PARALLEL=3 and num_ctx=32768, that's 3x 32K worth of KV
-    cache permanently resident in VRAM even when prompts are 2K. Instead,
-    we round num_ctx up to the next power of two above (input + num_predict
-    + margin). For typical ~2K prompts + 4K output, this gives num_ctx=8192
-    and frees several GB of VRAM - often the difference between fitting
-    on one GPU and spilling layers into system RAM.
+CONTEXT SIZING:
+    Ollama allocates KV cache sized to num_ctx per parallel slot, so for
+    Ollama we round num_ctx up to the next power of two above (input +
+    num_predict + margin) - often the difference between fitting on one
+    GPU and spilling layers into system RAM.
+
+    OpenAI-compatible servers fix the context at launch. There the
+    client instead keeps input + output inside the configured/probed
+    window by clamping the output budget.
+
+CIRCUIT BREAKER:
+    If the endpoint is unreachable for several calls in a row, analyze()
+    raises LLMUnavailableError instead of returning "no findings" - a
+    scan must never mark thousands of functions as analysed-and-clean
+    because the model server died overnight.
+
+ROLE ROUTING:
+    LLMRouter maps roles (analysis, judge, harness, crash_triage) to
+    clients, so e.g. the judge can run on a different model than the
+    finder. Roles that resolve to the same endpoint share one client and
+    therefore one concurrency limit.
 
 DEBUG DUMPS:
     When config.debug.dump_llm_responses is true, every LLM exchange is
-    written to {debug_dir}/<tag>.txt. The tag is supplied by the caller
-    (analyzer/verifier) and encodes pass, lens, and function id. Much
-    easier to skim than the DB during debugging. Failures are always
-    dumped (under a failures/ subdir) regardless of that flag, so you
-    can always see why a call gave up.
+    written to {debug_dir}/<tag>.txt. Failures are always dumped (under a
+    failures/ subdir) regardless of that flag.
 """
 
 from __future__ import annotations
 import asyncio
-import inspect
 import json
 import re
 import subprocess
@@ -45,32 +55,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# Use the SYNC API - confirmed working
-from ollama import chat as ollama_chat
-from ollama import list as ollama_list
-
-from scanner.config import LLMConfig, SamplingConfig, DebugConfig
+from scanner.config import LLMConfig, SamplingConfig, DebugConfig, LLM_ROLES
+from scanner.llm_backends import (
+    LLMBackend, BackendUnavailable, create_backend,
+)
 
 
 logger = logging.getLogger(__name__)
 
 
-# Probe whether the installed ollama Python client supports `think`.
-# This parameter disables reasoning mode on thinking models (gemma4,
-# deepseek-r1, qwen-qwq, etc). Without it, these models burn their entire
-# num_predict budget on internal reasoning and return content="".
-try:
-    _CHAT_SUPPORTS_THINK = 'think' in inspect.signature(ollama_chat).parameters
-except (ValueError, TypeError):
-    _CHAT_SUPPORTS_THINK = False
+class LLMUnavailableError(RuntimeError):
+    """The model endpoint stayed unreachable; the scan cannot continue."""
 
-if not _CHAT_SUPPORTS_THINK:
-    logger.warning(
-        "Installed ollama Python client does not support the 'think' "
-        "parameter. Reasoning-mode models (gemma4, deepseek-r1, qwen-qwq, "
-        "etc.) may return empty content because reasoning consumes the "
-        "token budget. Upgrade with: pip install -U ollama"
-    )
+
+# Marker key set on the fallback result when every attempt failed, so
+# callers can tell "the model found nothing" from "the model never
+# answered".
+FAILED_KEY = "_llm_failed"
+
+
+def call_failed(result: Optional[dict]) -> bool:
+    """True if `result` is the placeholder returned after all retries failed."""
+    return result is None or bool(result.get(FAILED_KEY))
 
 
 # ─── Stats ───────────────────────────────────────────────────
@@ -130,49 +136,6 @@ class AttemptRecord:
     out_tokens: int = 0
     content_preview: str = ""
     exception: str = ""
-
-
-# ─── Low-level sync call ─────────────────────────────────────
-
-def _sync_chat(
-    model: str,
-    messages: list[dict],
-    options: dict,
-    keep_alive: str,
-    think: bool = False,
-) -> dict:
-    """
-    The actual Ollama call using the sync API. This runs in a thread.
-
-    Returns a dict with 'content', 'thinking', 'prompt_eval_count', 'eval_count'.
-
-    `think` controls reasoning mode. Defaults to False because reasoning
-    models otherwise spend their entire num_predict budget thinking and
-    never emit the structured JSON we actually want. Ignored silently if
-    the installed ollama client doesn't support the parameter.
-    """
-    kwargs = {
-        "model": model,
-        "messages": messages,
-        "options": options,
-        "keep_alive": keep_alive,
-    }
-    if _CHAT_SUPPORTS_THINK:
-        kwargs["think"] = think
-
-    response = ollama_chat(**kwargs)
-
-    # Capture the thinking content separately so we can log it when the
-    # user-visible content came back empty (helps diagnose whether the
-    # model ignored think=False or hit num_predict mid-thought).
-    thinking = getattr(response.message, 'thinking', None) or ""
-
-    return {
-        'content': response.message.content or "",
-        'thinking': thinking,
-        'prompt_eval_count': getattr(response, 'prompt_eval_count', 0) or 0,
-        'eval_count': getattr(response, 'eval_count', 0) or 0,
-    }
 
 
 # ─── num_ctx sizing ──────────────────────────────────────────
@@ -273,17 +236,32 @@ def _write_debug_dump(
 
 # ─── The client ──────────────────────────────────────────────
 
-class OllamaClient:
+class LLMClient:
+    """One model endpoint with retries, JSON recovery and statistics."""
+
+    # Consecutive analyze() calls that failed purely on transport errors
+    # before the endpoint is declared down.
+    UNAVAILABLE_THRESHOLD = 4
 
     def __init__(
         self,
         config: LLMConfig,
         debug: Optional[DebugConfig] = None,
+        backend: Optional[LLMBackend] = None,
     ):
         self.config = config
         self.debug = debug or DebugConfig()
-        self.semaphore = asyncio.Semaphore(config.max_concurrent_requests)
+        self.backend = backend or create_backend(config)
+        self.semaphore = asyncio.Semaphore(max(1, config.max_concurrent_requests))
         self.stats = LLMStats()
+        self._transport_failure_streak = 0
+
+    @property
+    def model(self) -> str:
+        return self.backend.model
+
+    def context_window(self) -> int:
+        return self.backend.context_window()
 
     # ── Public API ───────────────────────────────────────────
 
@@ -294,33 +272,51 @@ class OllamaClient:
         sampling: Optional[SamplingConfig] = None,
         force_json: bool = True,
         debug_tag: Optional[str] = None,
-    ) -> Optional[dict]:
+        minimal_system_prompt: Optional[str] = None,
+    ) -> dict:
         """
-        Run analysis. Returns the parsed JSON (dict with "findings") or,
-        after all retries fail, a dict with an empty findings list.
+        Run one call. Returns the parsed JSON object, or with
+        force_json=False {"raw": <text>}.
+
+        After all retries fail the result is {"findings": [], FAILED_KEY:
+        True}; test with call_failed(). Raises LLMUnavailableError when
+        the endpoint has been unreachable for several calls in a row.
 
         debug_tag: if set and debug.dump_llm_responses is enabled, the
             full exchange is dumped to {debug_dir}/{debug_tag}.txt.
             Use slash-separated segments to organize files into subfolders
             (e.g. "pass4/memory_safety/func_123").
+        minimal_system_prompt: system prompt for the last-resort
+            "minimal" retry. Defaults to a short findings-schema prompt
+            for JSON calls and to `system_prompt` for raw calls; pass one
+            for JSON calls whose schema is not {"findings": [...]}.
         """
         sampling = sampling or SamplingConfig()
 
         sys_tokens = len(system_prompt) // 4
         usr_tokens = len(user_prompt) // 4
         total_tokens = sys_tokens + usr_tokens
-        num_ctx = _compute_num_ctx(total_tokens, sampling.num_predict)
+        num_predict = sampling.num_predict
 
-        logger.info(
-            f"LLM call: system={sys_tokens}tok user={usr_tokens}tok "
-            f"total={total_tokens}tok temp={sampling.temperature} "
-            f"max_out={sampling.num_predict} num_ctx={num_ctx}"
+        if self.backend.per_request_context:
+            num_ctx = _compute_num_ctx(total_tokens, num_predict)
+        else:
+            # Fixed window: keep the output budget inside what is left.
+            num_ctx = self.backend.context_window()
+            room = num_ctx - total_tokens - 256
+            if room < num_predict:
+                num_predict = max(512, room)
+
+        logger.debug(
+            f"LLM call [{debug_tag or '-'}]: system={sys_tokens}tok "
+            f"user={usr_tokens}tok temp={sampling.temperature} "
+            f"max_out={num_predict} num_ctx={num_ctx}"
         )
 
-        if total_tokens > num_ctx - sampling.num_predict - 256:
+        if total_tokens > num_ctx - num_predict - 256:
             logger.warning(
-                f"LARGE PROMPT: {total_tokens} tokens with num_ctx={num_ctx}. "
-                f"Response may be truncated."
+                f"LARGE PROMPT [{debug_tag or '-'}]: ~{total_tokens} tokens "
+                f"with context {num_ctx}. Response may be truncated."
             )
 
         messages = [
@@ -330,20 +326,30 @@ class OllamaClient:
 
         base_options = {
             "temperature": sampling.temperature,
-            "num_predict": sampling.num_predict,
+            "num_predict": num_predict,
             "top_p": sampling.top_p,
             "num_ctx": num_ctx,
         }
 
         async with self.semaphore:
-            return await self._call_with_recovery(
+            result = await self._call_with_recovery(
                 messages=messages,
                 base_options=base_options,
                 force_json=force_json,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 debug_tag=debug_tag,
+                minimal_system_prompt=minimal_system_prompt,
             )
+
+        if self._transport_failure_streak >= self.UNAVAILABLE_THRESHOLD:
+            raise LLMUnavailableError(
+                f"{self.backend.describe()} has been unreachable for "
+                f"{self._transport_failure_streak} consecutive calls. "
+                f"Progress is saved; fix the model server and rerun with "
+                f"--resume."
+            )
+        return result
 
     # ── Retry engine ─────────────────────────────────────────
 
@@ -355,11 +361,14 @@ class OllamaClient:
         system_prompt: str,
         user_prompt: str,
         debug_tag: Optional[str],
-    ) -> Optional[dict]:
+        minimal_system_prompt: Optional[str] = None,
+    ) -> dict:
         """
         Adaptive retry. The next strategy is chosen based on HOW the
         previous attempt failed, not just the attempt number.
         """
+        if minimal_system_prompt is None and not force_json:
+            minimal_system_prompt = system_prompt
         MAX_ATTEMPTS = 8
 
         empty_streak = 0       # consecutive empty responses so far
@@ -385,6 +394,7 @@ class OllamaClient:
                 current_messages=current_messages,
                 user_prompt=user_prompt,
                 json_nudge_count=json_nudge_count,
+                minimal_system_prompt=minimal_system_prompt,
             )
 
             logger.debug(
@@ -410,23 +420,24 @@ class OllamaClient:
 
             try:
                 result = await asyncio.to_thread(
-                    _sync_chat,
-                    self.config.model,
+                    self.backend.chat,
                     attempt_messages,
-                    options,
-                    self.config.keep_alive,
-                    self.config.think,
+                    temperature=options['temperature'],
+                    top_p=options['top_p'],
+                    max_tokens=options['num_predict'],
+                    want_json=force_json,
+                    num_ctx=options['num_ctx'],
                 )
                 record.duration_s = time.time() - start
-                record.in_tokens = result['prompt_eval_count']
-                record.out_tokens = result['eval_count']
+                record.in_tokens = result.prompt_tokens
+                record.out_tokens = result.completion_tokens
 
                 self.stats.total_duration_seconds += record.duration_s
                 self.stats.total_input_tokens += record.in_tokens
                 self.stats.total_output_tokens += record.out_tokens
 
-                content = result['content'].strip()
-                thinking = result.get('thinking', '').strip()
+                content = result.content.strip()
+                thinking = result.thinking.strip()
                 record.content_preview = content[:500]
 
                 # EMPTY
@@ -490,7 +501,10 @@ class OllamaClient:
 
             except Exception as e:
                 record.duration_s = time.time() - start
-                record.outcome = "exception"
+                record.outcome = (
+                    "unavailable" if isinstance(e, BackendUnavailable)
+                    else "exception"
+                )
                 record.exception = f"{type(e).__name__}: {e!r}"
                 attempts.append(record)
 
@@ -511,8 +525,19 @@ class OllamaClient:
                         self.config.retry_backoff_seconds[idx]
                     )
 
-                # Treat exceptions like empties for strategy selection
-                next_strategy = self._next_on_empty(empty_streak + 1)
+                # A dead endpoint will not come back within one ladder:
+                # three connection failures in a row end this call (the
+                # circuit breaker in analyze() takes it from there).
+                if (len(attempts) >= 3 and
+                        all(a.outcome == "unavailable" for a in attempts[-3:])):
+                    break
+
+                # Treat exceptions like empties for strategy selection,
+                # but retry the same request after a pure transport error.
+                if record.outcome == "unavailable":
+                    next_strategy = strategy
+                else:
+                    next_strategy = self._next_on_empty(empty_streak + 1)
                 continue
 
         # Loop exited. Either we broke (success) or ran out of attempts.
@@ -520,7 +545,11 @@ class OllamaClient:
             self.stats.failed_requests += 1
             final_outcome = self._classify_final(attempts)
             self._log_final_failure(debug_tag, attempts, final_outcome)
-            final_parsed = {"findings": []}
+            final_parsed = {"findings": [], FAILED_KEY: True}
+            if final_outcome == "unavailable":
+                self._transport_failure_streak += 1
+        else:
+            self._transport_failure_streak = 0
 
         # Debug dump (regardless of success/fail, if enabled)
         if self.debug.dump_llm_responses and debug_tag:
@@ -588,9 +617,11 @@ class OllamaClient:
         current_messages: list[dict],
         user_prompt: str,
         json_nudge_count: int,
+        minimal_system_prompt: Optional[str] = None,
     ) -> tuple[dict, list[dict]]:
         """Return (options, messages) for the given strategy."""
         options = dict(base_options)
+        fixed_window = not self.backend.per_request_context
 
         if strategy == "original":
             return options, list(base_messages)
@@ -599,10 +630,7 @@ class OllamaClient:
             # Give the model more room for thinking + answer. Recompute
             # num_ctx based on the new num_predict; may cross a ladder step.
             options["num_predict"] = options["num_predict"] * 2
-            input_tokens = sum(len(m["content"]) // 4 for m in base_messages)
-            options["num_ctx"] = _compute_num_ctx(
-                input_tokens, options["num_predict"]
-            )
+            self._fit_context(options, base_messages, fixed_window)
             return options, list(base_messages)
 
         if strategy == "grow_output_2":
@@ -611,10 +639,7 @@ class OllamaClient:
             # for typical prompts - intentional, as a last resort before
             # abandoning the reasoning chain entirely.
             options["num_predict"] = options["num_predict"] * 4
-            input_tokens = sum(len(m["content"]) // 4 for m in base_messages)
-            options["num_ctx"] = _compute_num_ctx(
-                input_tokens, options["num_predict"]
-            )
+            self._fit_context(options, base_messages, fixed_window)
             return options, list(base_messages)
 
         if strategy == "reduce_output":
@@ -654,9 +679,12 @@ class OllamaClient:
                 '"affected_lines":"1:5","confidence":0.8,'
                 '"suggested_fix":"..."}]} if found.'
             )
+            if minimal_system_prompt is not None:
+                short_system = minimal_system_prompt
             trimmed_user = self._trim_user_prompt(user_prompt, max_chars=6000)
             options["temperature"] = 0.3
-            options["num_ctx"] = max(4096, min(options["num_ctx"], 8192))
+            if not fixed_window:
+                options["num_ctx"] = max(4096, min(options["num_ctx"], 8192))
             options["num_predict"] = min(options["num_predict"], 2048)
             return options, [
                 {"role": "system", "content": short_system},
@@ -667,21 +695,57 @@ class OllamaClient:
         return options, list(base_messages)
 
     @staticmethod
+    def _fit_context(options: dict, messages: list[dict], fixed_window: bool) -> None:
+        """
+        After changing num_predict: for Ollama pick the ladder step that
+        fits; for a fixed-window server shrink the output budget to fit.
+        """
+        input_tokens = sum(len(m["content"]) // 4 for m in messages)
+        if fixed_window:
+            room = options["num_ctx"] - input_tokens - 256
+            options["num_predict"] = max(512, min(options["num_predict"], room))
+        else:
+            options["num_ctx"] = _compute_num_ctx(
+                input_tokens, options["num_predict"]
+            )
+
+    @staticmethod
     def _trim_user_prompt(user_prompt: str, max_chars: int) -> str:
         """
-        Trim a user prompt to fit. Prefer keeping the function body.
-        The build_individual_prompt helper inserts "## Function Body"
-        as a section header; if we find it, keep from there forward.
+        Trim a user prompt for a retry with a small budget, keeping what
+        matters most: the code under analysis.
+
+        The prompt builders mark the target code with a "## Function
+        Body" header. Context placed before it (file, headers, callers)
+        is dropped first; if the remainder is still too long, the long
+        per-lens instructions after the code are replaced by a one-line
+        task, and only then is the code itself cut.
         """
         if len(user_prompt) <= max_chars:
             return user_prompt
 
         body_start = user_prompt.find("## Function Body")
-        if body_start != -1 and len(user_prompt) - body_start <= max_chars:
-            return user_prompt[body_start:]
+        if body_start == -1:
+            return user_prompt[:max_chars] + "\n[... truncated for retry ...]"
 
-        # Otherwise, take the first chunk and mark as truncated
-        return user_prompt[:max_chars] + "\n[... truncated for retry ...]"
+        tail = user_prompt[body_start:]
+        if len(tail) <= max_chars:
+            return tail
+
+        # Cut at the first section after the code.
+        body_end = len(tail)
+        for marker in ("\n## Findings From Previous", "\n## Your Task",
+                       "\n## Functions That Call", "\n## Functions This One Calls"):
+            pos = tail.find(marker)
+            if pos != -1:
+                body_end = min(body_end, pos)
+        task = ("\n\n## Your Task\nAnalyze the function above and respond "
+                "with the JSON object described in the system prompt.")
+        body = tail[:body_end]
+        room = max_chars - len(task)
+        if len(body) > room:
+            body = body[:room] + "\n[... truncated for retry ...]\n```"
+        return body + task
 
     @staticmethod
     def _json_nudge_text(nudge_index: int) -> str:
@@ -717,7 +781,9 @@ class OllamaClient:
             return "no_attempts"
         if all(o == "empty" for o in outcomes):
             return "all_empty"
-        if all(o == "exception" for o in outcomes):
+        if all(o == "unavailable" for o in outcomes):
+            return "unavailable"
+        if all(o in ("exception", "unavailable") for o in outcomes):
             return "all_exceptions"
         if outcomes.count("bad_json") >= 3:
             return "json_unparseable"
@@ -736,7 +802,9 @@ class OllamaClient:
         """
         empties = sum(1 for a in attempts if a.outcome == "empty")
         bad_json = sum(1 for a in attempts if a.outcome == "bad_json")
-        excs = sum(1 for a in attempts if a.outcome == "exception")
+        excs = sum(
+            1 for a in attempts if a.outcome in ("exception", "unavailable")
+        )
 
         tag_part = f" [{debug_tag}]" if debug_tag else ""
 
@@ -759,8 +827,13 @@ class OllamaClient:
                 f"LLM gave up after {len(attempts)} attempts{tag_part}: "
                 f"reason={final_outcome} "
                 f"(empty={empties} bad_json={bad_json} exc={excs}). "
-                f"No content received in any attempt - likely CPU offload "
-                f"or OOM. Check `nvidia-smi` and `ollama ps`."
+                f"No content received in any attempt. "
+                + (
+                    f"Endpoint unreachable: {attempts[-1].exception[:200]}"
+                    if final_outcome == "unavailable" else
+                    "Likely CPU offload, OOM, or reasoning that exhausted "
+                    "the output budget. Check the model server's logs."
+                )
             )
 
         if self.debug.debug_dir and debug_tag and \
@@ -825,73 +898,58 @@ class OllamaClient:
 
     async def warmup(self) -> bool:
         """
-        Warm up the model. CRITICAL: we must pass num_ctx here, otherwise
-        Ollama loads the model with the model's default context length
-        (131072 for Gemma, up to 1M for some others). That pre-allocates
-        KV cache for 128K+ tokens across OLLAMA_NUM_PARALLEL slots, which
-        easily exceeds any single-GPU VRAM and forces CPU offload for the
-        remainder of the process lifetime. Per-request num_ctx overrides
-        this, but it doesn't shrink the already-allocated KV cache.
+        Load the model with one tiny request.
+
+        For Ollama this must pass num_ctx: otherwise Ollama loads the
+        model with its default context length (131072 for Gemma), which
+        pre-allocates KV cache for 128K+ tokens across
+        OLLAMA_NUM_PARALLEL slots and forces CPU offload for the rest of
+        the process lifetime. Fixed-window servers ignore num_ctx.
         """
-        logger.info(f"Warming up model {self.config.model}...")
+        logger.info(f"Warming up {self.backend.describe()}...")
         try:
             result = await asyncio.to_thread(
-                _sync_chat,
-                self.config.model,
+                self.backend.chat,
                 [{"role": "user",
                   "content": 'Say the word "ready" and nothing else.'}],
-                {
-                    "temperature": 0.3,
-                    "num_predict": 20,
-                    # Load with the VRAM-safe warmup size (16384), NOT
-                    # the ladder max. Ollama allocates KV cache sized to
-                    # whatever num_ctx it sees at load time, and that
-                    # determines initial GPU/CPU placement. We want the
-                    # model to land fully on GPU on startup; oversized
-                    # calls can still request a bigger num_ctx later and
-                    # Ollama will grow the allocation as needed.
-                    "num_ctx": _WARMUP_NUM_CTX,
-                },
-                self.config.keep_alive,
-                self.config.think,
+                temperature=0.3,
+                top_p=0.9,
+                # Room for a reasoning model to think briefly first.
+                max_tokens=64,
+                want_json=False,
+                num_ctx=_WARMUP_NUM_CTX,
             )
-            content = result['content'].strip()
             logger.info(
-                f"Model loaded. Response: {content[:80]!r} "
-                f"(loaded at num_ctx={_WARMUP_NUM_CTX})"
+                f"Model loaded. Response: {result.content.strip()[:80]!r} "
+                f"(context window: {self.context_window()} tokens)"
             )
             return True
         except Exception as e:
             logger.error(
-                f"Model warmup failed: {type(e).__name__}: {repr(e)}\n"
+                f"Model warmup failed: {type(e).__name__}: {e}\n"
                 f"{traceback.format_exc()}"
             )
             return False
 
     async def health_check(self) -> bool:
+        """Check the endpoint is up and settle the model name."""
         try:
-            models = ollama_list()
-            available = [m.model for m in models.models]
-            if self.config.model not in available:
-                logger.error(
-                    f"Model {self.config.model} not found. "
-                    f"Available: {available}. "
-                    f"Pull it with: ollama pull {self.config.model}"
-                )
-                return False
+            await asyncio.to_thread(self.backend.resolve_model)
             return True
         except Exception as e:
-            logger.error(
-                f"Ollama health check failed: {type(e).__name__}: {repr(e)}"
-            )
+            logger.error(f"LLM health check failed: {e}")
             return False
 
     async def check_gpu_placement(self) -> None:
         """
         Parse `ollama ps` to detect CPU offload. Logs a prominent ERROR
         if the model isn't 100% on GPU. This is the diagnostic you want
-        after any model or quantization change.
+        after any model or quantization change. Ollama only: other
+        servers have no comparable command, so check their own status
+        output (e.g. `strata launch --status`).
         """
+        if self.backend.name != "ollama":
+            return
         try:
             result = await asyncio.to_thread(
                 subprocess.run,
@@ -900,9 +958,9 @@ class OllamaClient:
                 text=True,
                 timeout=10,
             )
-        except FileNotFoundError:
+        except OSError:
             logger.warning(
-                "`ollama` CLI not in PATH, can't verify GPU placement."
+                "`ollama` CLI could not be run, can't verify GPU placement."
             )
             return
         except subprocess.TimeoutExpired:
@@ -924,13 +982,13 @@ class OllamaClient:
         # Parse: header row then one row per loaded model
         lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
         model_line = next(
-            (ln for ln in lines[1:] if self.config.model in ln),
+            (ln for ln in lines[1:] if self.model in ln),
             None,
         )
 
         if not model_line:
             logger.warning(
-                f"Model {self.config.model!r} not listed in `ollama ps`. "
+                f"Model {self.model!r} not listed in `ollama ps`. "
                 f"It may have unloaded between warmup and this check, "
                 f"or the model name may not match exactly."
             )
@@ -1025,4 +1083,79 @@ class OllamaClient:
         logger.warning(
             f"Could not parse PROCESSOR column from `ollama ps`: "
             f"{model_line.strip()}"
+        )
+
+
+# Backward-compatible name: the client was Ollama-only before backends
+# became pluggable.
+OllamaClient = LLMClient
+
+
+# ─── Role routing ────────────────────────────────────────────
+
+class LLMRouter:
+    """
+    Maps roles to clients.
+
+    Roles (config.LLM_ROLES):
+        analysis      - Passes 4-6 and variant analysis
+        judge         - Pass 7 verification
+        harness       - fuzz harness writing, compile fixes, seeds
+        crash_triage  - root-causing sanitizer crashes
+
+    Roles whose resolved (backend, endpoint, model) are identical share
+    one LLMClient, and with it one semaphore: the concurrency limit is a
+    property of the server, not of the role.
+    """
+
+    def __init__(self, config: LLMConfig, debug: Optional[DebugConfig] = None):
+        self._clients: dict[tuple, LLMClient] = {}
+        self._by_role: dict[str, LLMClient] = {}
+        for role in LLM_ROLES:
+            resolved = config.for_role(role)
+            key = (resolved.backend, resolved.endpoint, resolved.model)
+            if key not in self._clients:
+                self._clients[key] = LLMClient(resolved, debug=debug)
+            self._by_role[role] = self._clients[key]
+
+    @classmethod
+    def single(cls, client: LLMClient) -> "LLMRouter":
+        """A router that sends every role to one existing client."""
+        router = cls.__new__(cls)
+        router._clients = {("single",): client}
+        router._by_role = {role: client for role in LLM_ROLES}
+        return router
+
+    def client(self, role: str) -> LLMClient:
+        return self._by_role[role]
+
+    def clients(self) -> list[LLMClient]:
+        return list(self._clients.values())
+
+    def judge_is_independent(self) -> bool:
+        """True if the judge runs on a different model than the finder."""
+        return self._by_role["judge"] is not self._by_role["analysis"]
+
+    async def startup(self) -> Optional[str]:
+        """
+        Health-check and warm up every distinct endpoint.
+        Returns None on success, or an error message.
+        """
+        for client in self.clients():
+            if not await client.health_check():
+                return f"health check failed for {client.backend.describe()}"
+            if not await client.warmup():
+                return f"warmup failed for {client.backend.describe()}"
+            await client.check_gpu_placement()
+        return None
+
+    def describe(self) -> str:
+        parts = []
+        for role in LLM_ROLES:
+            parts.append(f"{role}={self._by_role[role].backend.describe()}")
+        return "; ".join(parts)
+
+    def stats_summary(self) -> str:
+        return " | ".join(
+            f"[{c.model}] {c.stats.summary()}" for c in self.clients()
         )
