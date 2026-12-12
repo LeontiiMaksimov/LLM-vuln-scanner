@@ -118,7 +118,7 @@ class LLMConfig:
     # Model name. For ollama: the tag to use (must be pulled). For
     # openai/strata: leave blank to use the one model the server
     # reports on GET /v1/models.
-    model: str = "batiai/gemma4-31b:q6"
+    model: str = "qwen4:35b-a3b"
     # Name of an environment variable holding the API key (optional on
     # localhost). Keeping the key out of the YAML keeps it out of the
     # scan_runs table and out of bug reports.

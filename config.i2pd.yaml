@@ -43,9 +43,9 @@ database:
 llm:
   host: "http://127.0.0.1:11434"
 
-  # Q6 default. If `ollama ps` shows CPU/GPU split after warmup,
-  # fall back to: model: "gemma4:31b"  (Q4_K_M, ~18GB).
-  model: "batiai/gemma4-31b:q6"
+  # Qwen4 35B-A3B. If `ollama ps` shows a CPU/GPU split after warmup,
+  # use a smaller quant of the same model.
+  model: "qwen4:35b-a3b"
 
   sampling:
     individual:

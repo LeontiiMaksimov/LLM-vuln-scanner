@@ -6,8 +6,7 @@ ranked by how well each finding is supported.
 
 **Model: Qwen4 35B-A3B.** The scanner now runs on Qwen4 35B-A3B, a
 mixture-of-experts model with 35B parameters, about 3B of them active per
-token (`qwen4:35b-a3b` on Ollama). It replaces Gemma 4 31B, which the
-project was first built around and named after. Other models still work:
+token (`qwen4:35b-a3b` on Ollama). Other models still work:
 the scanner talks to a model launched by **Strata**, to **Ollama**, or to
 any **OpenAI-compatible** server.
 

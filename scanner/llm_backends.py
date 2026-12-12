@@ -180,7 +180,7 @@ class LLMBackend:
 # ─── Ollama ──────────────────────────────────────────────────
 
 def ollama_model_pulled(model: str, available) -> bool:
-    """Ollama runs "gemma3" as "gemma3:latest", and lists it that way."""
+    """Ollama runs "qwen3" as "qwen3:latest", and lists it that way."""
     names = set(available)
     return model in names or (':' not in model and f"{model}:latest" in names)
 

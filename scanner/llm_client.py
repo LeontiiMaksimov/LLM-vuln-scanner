@@ -1144,7 +1144,7 @@ class LLMClient:
         Load the model with one tiny request.
 
         For Ollama this must pass num_ctx: otherwise Ollama loads the
-        model with its default context length (131072 for Gemma), which
+        model with its default context length (often 131072), which
         pre-allocates KV cache for 128K+ tokens across
         OLLAMA_NUM_PARALLEL slots and forces CPU offload for the rest of
         the process lifetime. Fixed-window servers ignore num_ctx.
@@ -1256,8 +1256,8 @@ class LLMClient:
             )
             logger.error("  FIXES (in order of impact):")
             logger.error(
-                "    1. Use a smaller quant: `ollama pull gemma4:31b` "
-                "(Q4_K_M ~18GB) vs Q6 (~26GB)"
+                "    1. Use a smaller quant of the model "
+                "(for example a Q4 tag of qwen4:35b-a3b)"
             )
             logger.error(
                 "    2. Reduce OLLAMA_NUM_PARALLEL in "

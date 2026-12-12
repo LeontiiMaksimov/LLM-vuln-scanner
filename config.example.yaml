@@ -159,7 +159,7 @@ llm:
   #
   #   backend: ollama
   #   host: "http://127.0.0.1:11434"
-  #   model: "batiai/gemma4-31b:q6"   # any pulled tag; `ollama pull` it first
+  #   model: "qwen4:35b-a3b"          # any pulled tag; `ollama pull` it first
   #   max_concurrent_requests: 3       # match OLLAMA_NUM_PARALLEL
   #   keep_alive: "24h"                # keep the model loaded between calls
   #   think: false                     # Ollama's reasoning switch

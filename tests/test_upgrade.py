@@ -95,14 +95,14 @@ class TestConfigCompatibility(unittest.TestCase):
         from scanner.config import load_config
         cfg = load_config(self.write({
             "target": {"repo_root": "/tmp", "project_name": "x"},
-            "llm": {"model": "gemma4:31b", "host": "http://127.0.0.1:11434",
+            "llm": {"model": "qwen4:35b-a3b", "host": "http://127.0.0.1:11434",
                     "sampling": {"judge": {"temperature": 0.05}}},
             "passes": {"individual_analysis": {"enabled": True,
                                                "lenses": ["memory_safety"]},
                        "grouped_analysis": {"enabled": True, "max_group_tokens": 9000}},
         }))
         self.assertEqual(cfg.llm.backend, "ollama")
-        self.assertEqual(cfg.llm.model, "gemma4:31b")
+        self.assertEqual(cfg.llm.model, "qwen4:35b-a3b")
         self.assertEqual(cfg.llm.get_sampling("judge").temperature, 0.05)
         self.assertEqual(cfg.passes.grouped_analysis.max_group_tokens, 9000)
         # New sections exist with defaults.
@@ -146,7 +146,7 @@ class TestConfigCompatibility(unittest.TestCase):
     def test_backend_flag_drops_the_files_endpoint_for_another_backend(self):
         from scanner.config import load_config
         path = self.write({"target": {"repo_root": "/tmp"},
-                           "llm": {"backend": "ollama", "model": "gemma:31b"}})
+                           "llm": {"backend": "ollama", "model": "qwen4:35b"}})
         cfg = load_config(path, overrides={"llm": {"backend": "strata"}})
         self.assertEqual((cfg.llm.backend, cfg.llm.model, cfg.llm.endpoint),
                          ("strata", "", "http://127.0.0.1:8080/v1"))
@@ -273,14 +273,14 @@ class TestOpenAICompatBackend(unittest.TestCase):
             self.assertIn("'a'", str(ctx.exception))
 
     def test_ollama_untagged_model_name_means_latest(self):
-        # `ollama run gemma3` works; preflight said "not pulled" because
-        # /api/tags lists it as gemma3:latest.
+        # `ollama run qwen3` works; preflight said "not pulled" because
+        # /api/tags lists it as qwen3:latest.
         from scanner.llm_backends import check_endpoint
-        with FakeLLMServer(models=("gemma3:latest", "qwen3:32b")) as server:
+        with FakeLLMServer(models=("qwen3:latest", "llama3:8b")) as server:
             base = dict(backend="ollama", host=f"http://127.0.0.1:{server.port}")
-            errors, _ = check_endpoint(llm_config(server, model="gemma3", **base))
-            self.assertEqual(errors, [])
             errors, _ = check_endpoint(llm_config(server, model="qwen3", **base))
+            self.assertEqual(errors, [])
+            errors, _ = check_endpoint(llm_config(server, model="llama3", **base))
             self.assertEqual(len(errors), 1)
             self.assertIn("not pulled", errors[0])
 

@@ -512,7 +512,7 @@ def _error_bytes(root: Node) -> int:
 def estimate_tokens(text: str) -> int:
     """
     Rough token count. Real tokenization is ~1 token per 4 chars for code
-    in Gemma/Llama-style tokenizers. Good enough for budget planning.
+    in Qwen/Llama-style tokenizers. Good enough for budget planning.
 
     Why not use the actual tokenizer:
     - Adds a dependency

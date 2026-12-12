@@ -387,7 +387,7 @@ Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
 
 # Default context length for requests that don't specify num_ctx. This
 # is CRITICAL: without it, Ollama loads the model with the MODEL'S
-# default context (131072 for Gemma, up to 1M for some others), which
+# default context (often 131072, up to 1M for some models), which
 # pre-allocates KV cache for 128K+ tokens per parallel slot and forces
 # CPU offload. We cap at 16384 to match the scanner's adaptive ladder.
 # Per-request num_ctx still overrides this, but at least no stray
@@ -409,8 +409,7 @@ EOF
     systemctl enable ollama
 
     log "  Ollama configured. Pull the model with:"
-    log "    ollama pull gemma4:31b              # default Q4_K_M, ~18GB, RECOMMENDED"
-    log "    ollama pull batiai/gemma4-31b:q6   # Q6 ~26GB, tight fit on 32GB GPU"
+    log "    ollama pull qwen4:35b-a3b          # Qwen4 35B-A3B, the default model"
 elif [[ "$LLM_BACKEND" == "strata" ]]; then
     log "Model server: Strata (not installed by this script)."
     if command -v strata >/dev/null; then
@@ -491,7 +490,7 @@ fi
 echo ""
 echo "Next steps:"
 if [[ "$LLM_BACKEND" == "ollama" ]]; then
-    echo "  1. Pull a model:          ollama pull batiai/gemma4-31b:q6   (or any other tag)"
+    echo "  1. Pull a model:          ollama pull qwen4:35b-a3b   (or any other tag)"
     echo "  2. Verify GPU placement:  ollama run <model> hi && ollama ps"
     echo "                            PROCESSOR column must show '100% GPU'"
     echo "  3. Create the config:     cp $PROJECT_ROOT/config.example.yaml $PROJECT_ROOT/config.yaml"
