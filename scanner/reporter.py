@@ -65,7 +65,7 @@ from scanner.evidence import (
 
 logger = logging.getLogger(__name__)
 
-TOOL_NAME = "gemma4-vuln-scanner"
+TOOL_NAME = "llm-vuln-scanner"
 
 # Severity to SARIF level mapping
 SARIF_LEVELS = {

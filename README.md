@@ -1,12 +1,15 @@
-# gemma4-vuln-scanner
+# LLM vuln scanner
 
 A defensive vulnerability-research tool: it reads a codebase with a
 locally hosted LLM, fuzzes it in parallel, and reports what it found
 ranked by how well each finding is supported.
 
-The repository name is historical. No particular model is required: the
-scanner talks to a model launched by **Strata**, to **Ollama**, or to any
-**OpenAI-compatible** server.
+**Model: Qwen4 35B-A3B.** The scanner now runs on Qwen4 35B-A3B, a
+mixture-of-experts model with 35B parameters, about 3B of them active per
+token (`qwen4:35b-a3b` on Ollama). It replaces Gemma 4 31B, which the
+project was first built around and named after. Other models still work:
+the scanner talks to a model launched by **Strata**, to **Ollama**, or to
+any **OpenAI-compatible** server.
 
 It is a find-and-report tool. A confirmed bug comes with the crashing
 input, the sanitizer report and the command that reproduces it. There is
@@ -167,9 +170,9 @@ than `--context` (a llama.cpp-based server may split `--context` across
 **Ollama:**
 
 ```bash
-ollama pull batiai/gemma4-31b:q6            # or any other tag
+ollama pull qwen4:35b-a3b                   # the model this project uses
 ./scripts/run-scan.sh /path/to/code --backend ollama \
-    --model batiai/gemma4-31b:q6 --check
+    --model qwen4:35b-a3b --check
 ```
 
 **Any other OpenAI-compatible server** (llama.cpp `llama-server`, vLLM,
