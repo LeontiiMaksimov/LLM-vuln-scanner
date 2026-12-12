@@ -59,7 +59,7 @@ class TestConfig(unittest.TestCase):
                 yaml.dump(raw, f)
             cfg = load_config(str(patched))
             self.assertEqual(cfg.target.project_name, 'OpenBSD')
-            self.assertEqual(cfg.llm.model, 'gemma4:31b')
+            self.assertEqual(cfg.llm.model, 'batiai/gemma4-31b:q6')
             self.assertEqual(cfg.llm.host, 'http://127.0.0.1:11434')
             self.assertEqual(cfg.llm.keep_alive, '24h')
 
